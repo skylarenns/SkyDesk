@@ -30,6 +30,27 @@ final class DatagramVideoTests: XCTestCase {
                        piece + Data([4]))
     }
 
+    func testFullBufferRejectsNewFramesButAcceptsDataAndParityForExistingFrames() {
+        var buffer = DatagramReceiveBuffer(first: 1)
+        let limit = DatagramReceiveBuffer.maximumWaiting
+        for frame in 1...UInt64(limit) {
+            _ = buffer.insert(frame: frame, index: 0, count: 2, payload: Data([1]), now: 0)
+        }
+        let extra = UInt64(limit + 1)
+        _ = buffer.insert(frame: extra, index: 0, count: 2, payload: Data([9]), now: 0)
+        _ = buffer.insertParity(frame: extra, group: 1, count: 2, groupSize: 1, lastLength: 1, payload: Data([9]), now: 0)
+        XCTAssertEqual(buffer.waiting, limit)
+        XCTAssertEqual(buffer.piecesReceived, limit)
+        XCTAssertEqual(buffer.piecesRebuilt, 0)
+        let recovered = buffer.insertParity(frame: 2, group: 1, count: 2, groupSize: 1,
+                                            lastLength: 1, payload: Data([3]), now: 1)
+        XCTAssertTrue(recovered.isEmpty)
+        XCTAssertEqual(buffer.waiting, limit)
+        let ready = buffer.insert(frame: 1, index: 1, count: 2, payload: Data([2]), now: 1)
+        XCTAssertEqual(ready.map(\.bytes), [Data([1, 2]), Data([1, 3])])
+        XCTAssertEqual(buffer.waiting, limit - 2)
+    }
+
     func testReconnectDiscardsPartialFrameBeforeSequenceReuse() {
         var buffer = DatagramReceiveBuffer(first: 1)
         _ = buffer.insert(frame: 2, index: 0, count: 2, payload: Data([9]), now: 0)
