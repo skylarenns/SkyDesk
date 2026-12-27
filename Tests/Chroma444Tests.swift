@@ -39,7 +39,7 @@ final class Chroma444Tests: XCTestCase {
         for index in 1...6 {
             encoder.encode(source, sequence: UInt64(index), captureTime: monotonicNanos(), timestamp: CMTime(value: Int64(index), timescale: 60)) { encoded in
                 do {
-                    try decoder.decode(try encoded.get()) { decoded in
+                    try decoder.decode(try VideoFrame(data: encoded.get().encoded(), forDecode: true)) { decoded in
                         if index == 6 {
                             switch decoded { case .success(let image): result = image; case .failure(let error): failure = error }
                             done.fulfill()

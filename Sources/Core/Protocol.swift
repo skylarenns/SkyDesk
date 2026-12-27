@@ -330,29 +330,35 @@ public struct VideoFrame {
         return data
     }
     public init(data: Data) throws {
-        guard data.count >= 27, data.count <= WireParser.limit(.video), data[24] <= 3, data[25] <= 3 else {
+        try self.init(data: data, forDecode: false)
+    }
+
+    /// Only the decoder can consume a payload with a nonzero startIndex.
+    init(data: Data, forDecode: Bool) throws {
+        let start = data.startIndex
+        guard data.count >= 27, data.count <= WireParser.limit(.video), data[start + 24] <= 3, data[start + 25] <= 3 else {
             throw DeskError.invalid("Invalid video frame header.")
         }
         sequence = data.integer(at: 0, as: UInt64.self)
         captureTime = data.integer(at: 8, as: UInt64.self)
         encodeTime = data.integer(at: 16, as: UInt64.self)
-        keyframe = data[24] & 1 != 0
-        afterIdle = data[24] & 2 != 0
+        keyframe = data[start + 24] & 1 != 0
+        afterIdle = data[start + 24] & 2 != 0
         var offset = 26
         var parameters: [Data] = []
-        for _ in 0..<data[25] {
+        for _ in 0..<data[start + 25] {
             guard data.count - offset >= 4 else { throw DeskError.invalid("Truncated HEVC parameters.") }
             let length = Int(data.integer(at: offset, as: UInt32.self)); offset += 4
             guard (1...65536).contains(length), data.count - offset >= length else {
                 throw DeskError.invalid("Invalid HEVC parameter length.")
             }
-            parameters.append(data.subdata(in: offset..<offset + length)); offset += length
+            parameters.append(data.subdata(in: (start + offset)..<(start + offset + length))); offset += length
         }
         guard offset < data.count, !keyframe || parameters.count == 3 else {
             throw DeskError.invalid("Missing HEVC frame data or keyframe parameters.")
         }
         parameterSets = parameters
-        bytes = data.subdata(in: offset..<data.count)
+        bytes = forDecode ? data.dropFirst(offset) : data.subdata(in: (start + offset)..<data.endIndex)
     }
 }
 
