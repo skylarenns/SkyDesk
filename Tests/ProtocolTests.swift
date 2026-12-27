@@ -13,6 +13,55 @@ final class ProtocolTests: XCTestCase {
         var parser = WireParser()
         XCTAssertEqual(try parser.append(packet + packet).count, 2)
     }
+    func testMixedPacketBoundaries() throws {
+        let packets = [WireKind.control, .video, .audio, .file, .control].enumerated().map { index, kind in
+            WirePacket(kind: kind, payload: Data(repeating: UInt8(index), count: [3, 70001, 20, 512, 1][index]))
+        }
+        let stream = try packets.reduce(into: Data()) { try $0.append($1.encoded()) }
+        for sizes in [[1], [15, 12, 64, 1460], [65536], [7, 33, 4096, 2, 17]] {
+            var parser = WireParser()
+            var decoded = [WirePacket]()
+            var offset = 0
+            var step = 0
+            while offset < stream.count {
+                let end = min(stream.count, offset + sizes[step % sizes.count])
+                decoded += try parser.append(stream[offset..<end])
+                offset = end
+                step += 1
+            }
+            XCTAssertEqual(decoded.map(\.kind), packets.map(\.kind))
+            XCTAssertEqual(decoded.map(\.payload), packets.map(\.payload))
+        }
+    }
+
+    func testPendingBodyIsConnectionLocal() throws {
+        var parser = WireParser()
+        let video = try WirePacket(kind: .video, payload: Data(count: 100000)).encoded()
+        XCTAssertTrue(try parser.append(video.prefix(20)).isEmpty)
+        XCTAssertThrowsError(try parser.append(Data(count: 65537)))
+        parser = WireParser()
+        let ping = try WirePacket.control(.ping(42)).encoded()
+        XCTAssertEqual(try parser.append(ping).first?.kind, .control)
+    }
+
+    func testRejectsNextHeaderImmediatelyAfterFragmentedBody() throws {
+        let packet = try WirePacket.control(.ping(42)).encoded()
+        for kind in [WireKind.control, .video, .audio, .file] {
+            for length in [0, WireParser.limit(kind) + 1, 1] {
+                var header = Data([0x53, 0x4b, 0x59, 0x44, 1, kind.rawValue, 0, 0])
+                header.appendInteger(UInt32(length))
+                if length == 1 { header[6] = 1 }
+                var parser = WireParser()
+                XCTAssertTrue(try parser.append(packet.dropLast()).isEmpty)
+                XCTAssertEqual(try parser.append(packet.suffix(1) + header.prefix(11)).count, 1)
+                XCTAssertThrowsError(try parser.append(header.suffix(1))) { error in
+                    let reason = length == 1 ? "Unsupported SkyDesk protocol header." : "Invalid packet length."
+                    XCTAssertEqual(error as? DeskError, .invalid(reason))
+                }
+            }
+        }
+    }
+
     func testRejectsVersionAndLengthBeforeBody() throws {
         var header = Data([0x53, 0x4b, 0x59, 0x44, 1, 1, 0, 0])
         header.appendInteger(UInt32(65537))
