@@ -323,10 +323,12 @@ public struct DatagramReceiveBuffer {
         if let next, frame < next { duplicates += 1; return [] }
         if highest == nil || frame > highest! { highest = frame; highestSeenAt = now }
         guard complete[frame] == nil else { duplicates += 1; return [] }
-        var entry = partial[frame] ?? Partial(pieces: Array(repeating: nil, count: count), lastProgress: now)
-        guard entry.pieces.count == count, index < count else { return [] }       // inconsistent: ignore
-        guard entry.pieces[index] == nil else { duplicates += 1; return [] }
-        guard partial[frame] != nil || waiting < Self.maximumWaiting else { return [] }
+        guard index >= 0, index < count else { return [] }
+        if let existing = partial[frame] {
+            guard existing.pieces.count == count else { return [] }
+            guard existing.pieces[index] == nil else { duplicates += 1; return [] }
+        } else if waiting >= Self.maximumWaiting { return [] }
+        var entry = takePartial(frame: frame, count: count, now: now)
         entry.pieces[index] = payload; entry.have += 1; entry.lastProgress = now
         if entry.lastNack >= 0, now - entry.lastNack < 1 { recovery = recovery * 0.8 + (now - entry.lastNack) * 0.2 }
         if index > entry.top + 1, entry.gapSince == nil { entry.gapSince = now }
@@ -343,10 +345,12 @@ public struct DatagramReceiveBuffer {
         if let next, frame < next { return [] }
         if highest == nil || frame > highest! { highest = frame; highestSeenAt = now }
         guard complete[frame] == nil else { return [] }
-        var entry = partial[frame] ?? Partial(pieces: Array(repeating: nil, count: count), lastProgress: now)
-        guard entry.pieces.count == count, groupSize >= 1, group * groupSize < count,
-              entry.parityGroup == nil || entry.parityGroup == groupSize else { return [] }       // inconsistent: ignore
-        guard partial[frame] != nil || waiting < Self.maximumWaiting else { return [] }
+        guard count > 0, groupSize >= 1, group >= 0, group <= (count - 1) / groupSize else { return [] }
+        if let existing = partial[frame] {
+            guard existing.pieces.count == count,
+                  existing.parityGroup == nil || existing.parityGroup == groupSize else { return [] }
+        } else if waiting >= Self.maximumWaiting { return [] }
+        var entry = takePartial(frame: frame, count: count, now: now)
         entry.parityGroup = groupSize; entry.lastLength = lastLength
         entry.parity[group] = payload
         entry.lastProgress = now
@@ -354,9 +358,13 @@ public struct DatagramReceiveBuffer {
         rebuild(&entry, group: group, now: now)
         return store(entry, frame: frame)
     }
+    // Validate before taking the entry. Leaving it in the dictionary during mutation
+    // forces a copy of the pieces array or parity dictionary on every packet.
+    private mutating func takePartial(frame: UInt64, count: Int, now: Double) -> Partial {
+        partial.removeValue(forKey: frame) ?? Partial(pieces: Array(repeating: nil, count: count), lastProgress: now)
+    }
     private mutating func store(_ entry: Partial, frame: UInt64) -> [(frame: UInt64, bytes: Data)] {
         if entry.have == entry.pieces.count {
-            partial[frame] = nil
             complete[frame] = entry.pieces.reduce(into: Data()) { $0.append($1!) }
         } else { partial[frame] = entry }
         return release()

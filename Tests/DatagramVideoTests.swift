@@ -9,6 +9,37 @@ private struct Lottery: RandomNumberGenerator {
 }
 
 final class DatagramVideoTests: XCTestCase {
+    func testRejectedPacketsPreserveProgressAndCopiedBuffersFinishIndependently() {
+        var first = DatagramReceiveBuffer(first: 1)
+        let piece = Data(repeating: 1, count: DatagramPacket.payloadSize)
+        _ = first.insert(frame: 1, index: 0, count: 2, payload: piece, now: 0)
+        var second = first
+        XCTAssertTrue(first.insert(frame: 1, index: -1, count: 2, payload: piece, now: 0).isEmpty)
+        XCTAssertTrue(first.insertParity(frame: 1, group: Int.max, count: 2, groupSize: 2, lastLength: 1,
+                                         payload: piece, now: 0).isEmpty)
+        _ = first.insert(frame: 1, index: 1, count: 3, payload: piece, now: 0)
+        _ = first.insert(frame: 1, index: 0, count: 2, payload: Data([9]), now: 0)
+        XCTAssertEqual(first.duplicates, 1)
+        _ = first.insertParity(frame: 1, group: 0, count: 3, groupSize: 2, lastLength: 1, payload: piece, now: 0)
+        let rebuilt = first.insertParity(frame: 1, group: 0, count: 2, groupSize: 2, lastLength: 1,
+                                         payload: Data([3]), now: 0.2)
+        XCTAssertEqual(rebuilt.first?.bytes, piece + Data([2]))
+        XCTAssertEqual(first.piecesRebuilt, 1)
+        XCTAssertEqual(second.piecesRebuilt, 0)
+        XCTAssertEqual(second.insert(frame: 1, index: 1, count: 2, payload: Data([4]), now: 0.2).first?.bytes,
+                       piece + Data([4]))
+    }
+
+    func testReconnectDiscardsPartialFrameBeforeSequenceReuse() {
+        var buffer = DatagramReceiveBuffer(first: 1)
+        _ = buffer.insert(frame: 2, index: 0, count: 2, payload: Data([9]), now: 0)
+        buffer = DatagramReceiveBuffer()
+        XCTAssertTrue(buffer.insert(frame: 2, index: 1, count: 2, payload: Data([2]), now: 1).isEmpty)
+        XCTAssertEqual(buffer.insert(frame: 1, bytes: Data([0])).map(\.frame), [1])
+        XCTAssertEqual(buffer.insert(frame: 2, index: 0, count: 2, payload: Data([1]), now: 1.2).first?.bytes,
+                       Data([1, 2]))
+    }
+
     func testPacketsSurviveTheWireAndRubbishIsRejected() {
         let session = UUID()
         let packets: [DatagramPacket] = [
