@@ -30,6 +30,22 @@ final class FileTransferTests: XCTestCase {
         XCTAssertEqual(try FileNames.uniqueURL(for: "photo.jpg", in: root).lastPathComponent, "photo 3.jpg")
         XCTAssertEqual(try FileNames.uniqueURL(for: "notes", in: root).lastPathComponent, "notes")
     }
+    func testReceiveSlicePreservesBytesAndPublicIndexing() throws {
+        let expected = FileChunk(id: UUID(), offset: 0, data: Data((0...255).map(UInt8.init)))
+        var storage = Data(repeating: 0xff, count: 7)
+        storage.append(expected.packet().payload)
+        let packet = WirePacket(kind: .file, payload: storage.dropFirst(7))
+        XCTAssertEqual(packet.payload.startIndex, 7)
+        let decoded = try FileChunk(packet: packet)
+        XCTAssertEqual(decoded.data.startIndex, 0)
+        XCTAssertEqual(decoded, expected)
+        let receiver = FileReceiver(directory: root)
+        try receiver.offer(id: expected.id, name: "slice.bin", size: UInt64(expected.data.count))
+        try receiver.write(FileChunk(receiving: packet))
+        XCTAssertEqual(try Data(contentsOf: receiver.complete(id: expected.id)), expected.data)
+        XCTAssertThrowsError(try FileChunk(receiving: WirePacket(kind: .file, payload: packet.payload.prefix(24))))
+    }
+
     func testChunkRoundTripAndPacketLimit() throws {
         let chunk = FileChunk(id: UUID(), offset: 123_456_789, data: Data((0..<FileSender.chunkSize).map { UInt8($0 & 255) }))
         let packet = chunk.packet()

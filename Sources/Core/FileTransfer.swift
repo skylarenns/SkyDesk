@@ -39,12 +39,17 @@ public struct FileChunk: Equatable {
         return WirePacket(kind: .file, payload: payload)
     }
     public init(packet: WirePacket) throws {
+        let chunk = try FileChunk(receiving: packet)
+        self.init(id: chunk.id, offset: chunk.offset, data: chunk.data.subdata(in: chunk.data.indices))
+    }
+    // FileReceiver writes synchronously and accepts a nonzero startIndex. Keep public decoding zero-based.
+    init(receiving packet: WirePacket) throws {
         guard packet.kind == .file, packet.payload.count > 24 else { throw DeskError.invalid("Invalid file chunk.") }
         let bytes = [UInt8](packet.payload.prefix(16))
         id = UUID(uuid: (bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
                          bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13], bytes[14], bytes[15]))
         offset = packet.payload.integer(at: 16, as: UInt64.self)
-        data = packet.payload.subdata(in: packet.payload.startIndex + 24..<packet.payload.endIndex)
+        data = packet.payload.dropFirst(24)
     }
 }
 
@@ -212,12 +217,12 @@ public final class FileTransferEngine {
             guard !closed else { return }
             if packet.kind == .file {
                 do {
-                    let chunk = try FileChunk(packet: packet)
+                    let chunk = try FileChunk(receiving: packet)
                     let received = try receiver.write(chunk)
                     sendMessage?(.file(FileEvent(kind: .ack, id: chunk.id, bytes: received)))
                     updateIncoming(chunk.id, done: received)
                 } catch let error {
-                    if let chunk = try? FileChunk(packet: packet) { failIncoming(chunk.id, error.localizedDescription) }
+                    if let chunk = try? FileChunk(receiving: packet) { failIncoming(chunk.id, error.localizedDescription) }
                 }
                 return
             }
