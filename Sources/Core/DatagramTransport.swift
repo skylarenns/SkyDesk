@@ -41,7 +41,9 @@ public final class VideoDatagramSender {
     private var finished = false
     private var reported = Counters()
     private var parityPolicy = ParityPolicy()
-    private var policyTick = 0
+    private var policyTimer: DispatchSourceTimer?
+    private(set) var probing = false
+    private var lastBusy = 0.0
     private var policyMark = Counters()
     /// For tests: always send parity in groups of this size, whatever the link looks like.
     public var forcedParityGroup: Int?
@@ -84,8 +86,14 @@ public final class VideoDatagramSender {
     public func send(frame: UInt64, bytes: Data) {
         queue.async { [self] in
             guard !finished, accepted != nil else { onStopped?(nil, [(frame, bytes)]); return }
-            guard buffer.add(frame: frame, bytes: bytes, now: seconds()) else {
+            let now = seconds()
+            guard buffer.add(frame: frame, bytes: bytes, now: now) else {
                 stop("Too much video is waiting to be acknowledged.", extra: [(frame, bytes)]); return
+            }
+            lastBusy = now
+            if !probing {
+                probing = true
+                timer?.schedule(deadline: .now() + .milliseconds(5), repeating: .milliseconds(5), leeway: .milliseconds(1))
             }
             pump()
         }
@@ -121,24 +129,35 @@ public final class VideoDatagramSender {
     private func begin() {
         buffer.parityGroup = forcedParityGroup
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(5), repeating: .milliseconds(5), leeway: .milliseconds(1))
         timer.setEventHandler { [weak self] in
             guard let self, !self.finished else { return }
             let now = seconds()
+            // Keep the timer running across short gaps between frames, even on a fast LAN.
+            if !self.buffer.isEmpty || self.buffer.pending {
+                self.lastBusy = now
+            } else if now - self.lastBusy >= 0.25 {
+                self.probing = false
+                self.timer?.schedule(deadline: .distantFuture)
+                return
+            }
             if let age = self.buffer.oldestAge(now: now), age > self.stallLimit { self.stop("Video over UDP stopped being acknowledged."); return }
             self.buffer.probe(now: now)
-            // Once a second: is parity worth sending on this link?
-            self.policyTick += 1
-            if self.policyTick % 200 == 0 {
-                let sent = self.buffer.piecesSent - self.policyMark.sent, resent = self.buffer.piecesResent - self.policyMark.resent
-                self.policyMark = Counters(sent: self.buffer.piecesSent, resent: self.buffer.piecesResent)
-                let share = sent >= 50 ? Double(resent) / Double(sent) : 0
-                self.buffer.parityGroup = self.forcedParityGroup ?? self.parityPolicy.update(acknowledgeTime: self.buffer.acknowledgeTime, resentShare: share)
-                self.parityOn = self.buffer.parityGroup != nil
-            }
             self.pump()
         }
         self.timer = timer; timer.resume()
+
+        // Link policy keeps its own cadence even when there are no frames to probe.
+        let policy = DispatchSource.makeTimerSource(queue: queue)
+        policy.schedule(deadline: .now() + 1, repeating: .seconds(1))
+        policy.setEventHandler { [weak self] in
+            guard let self, !self.finished else { return }
+            let sent = self.buffer.piecesSent - self.policyMark.sent, resent = self.buffer.piecesResent - self.policyMark.resent
+            self.policyMark = Counters(sent: self.buffer.piecesSent, resent: self.buffer.piecesResent)
+            let share = sent >= 50 ? Double(resent) / Double(sent) : 0
+            self.buffer.parityGroup = self.forcedParityGroup ?? self.parityPolicy.update(acknowledgeTime: self.buffer.acknowledgeTime, resentShare: share)
+            self.parityOn = self.buffer.parityGroup != nil
+        }
+        policyTimer = policy; policy.resume()
         onActive?()
     }
     private func pump() {
@@ -169,7 +188,9 @@ public final class VideoDatagramSender {
     private func stop(_ reason: String?, extra: [(frame: UInt64, bytes: Data)] = []) {
         guard !finished else { return }
         finished = true
-        timer?.cancel(); timer = nil; wake?.cancel(); wake = nil
+        timer?.cancel(); timer = nil; probing = false
+        policyTimer?.cancel(); policyTimer = nil
+        wake?.cancel(); wake = nil
         let unsent = buffer.unacknowledged() + extra
         buffer.removeAll()
         connection.stateUpdateHandler = nil

@@ -60,7 +60,7 @@ final class DatagramTransportTests: XCTestCase {
     }
 
     /// Streams `count` frames from a sender to a receiver through the relay and returns what the receiver released.
-    private func stream(count: UInt64, loss: Double, blackoutAfter: UInt64? = nil, parity: Int? = nil) throws -> (frames: [UInt64], resent: Int, dropped: Int, viaFallback: Int, parity: Int, rebuilt: Int) {
+    private func stream(count: UInt64, loss: Double, blackoutAfter: UInt64? = nil, parity: Int? = nil, pauseAfterFirst: Bool = false) throws -> (frames: [UInt64], resent: Int, dropped: Int, viaFallback: Int, parity: Int, rebuilt: Int) {
         let credential = PairingCredential.device(UUID(), key: try PairingKey())
         let session = UUID()
         let macQueue = DispatchQueue(label: "skydesk.test.mac"), padQueue = DispatchQueue(label: "skydesk.test.pad")
@@ -112,11 +112,18 @@ final class DatagramTransportTests: XCTestCase {
         feeder.schedule(deadline: .now(), repeating: .microseconds(8_333))
         feeder.setEventHandler { [weak self] in
             guard let self, next <= count else { feeder.cancel(); return }
+            if pauseAfterFirst && next == 3 {
+                XCTAssertEqual(sender?.probing, false)
+                XCTAssertEqual(sender?.parityOn, true)
+            }
             if let limit = blackoutAfter, next == limit { relay.blackout = true }
             sender?.send(frame: next, bytes: self.frameBytes(next)); next += 1
+            if pauseAfterFirst && next == 3 {
+                feeder.schedule(deadline: .now() + 1.3, repeating: .microseconds(8_333))
+            }
         }
         feeder.resume()
-        wait(for: [finished], timeout: 30)
+        wait(for: [finished], timeout: pauseAfterFirst ? 3 : 30)
         var resent = 0, paritySent = 0
         let counted = expectation(description: "counters")
         if let sender { sender.drainCounters { resent = $0.resent; paritySent = $0.parity; counted.fulfill() } } else { counted.fulfill() }
@@ -125,6 +132,13 @@ final class DatagramTransportTests: XCTestCase {
         sender?.close(); listener.cancel(); relay.stop()
         XCTAssertTrue(intact, "a frame arrived with the wrong bytes")
         return (padQueue.sync { released }, resent, relay.dropped, padQueue.sync { fallback }, paritySent, receiver.rebuilt)
+    }
+
+    func testIdleSenderKeepsParityClockAndResumesTimeoutAfterPause() throws {
+        // Only the last frame is lost. No subsequent send can restart the stall check.
+        let result = try stream(count: 3, loss: 0, blackoutAfter: 3, parity: 8, pauseAfterFirst: true)
+        XCTAssertEqual(result.frames, [1, 2, 3])
+        XCTAssertEqual(result.viaFallback, 1)
     }
 
     func testEncryptedUDPCarriesTheStreamInOrder() throws {
