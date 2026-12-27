@@ -72,13 +72,19 @@ public enum FileNames {
         let safe = sanitized(name)
         let ext = (safe as NSString).pathExtension
         let stem = (safe as NSString).deletingPathExtension
+        var prefix: String?
         for index in 1...10_000 {
             let candidate = index == 1 ? safe : (ext.isEmpty ? "\(stem) \(index)" : "\(stem) \(index).\(ext)")
+            // Skip only confirmed collisions. Every possible destination still passes the URL checks below.
+            if let prefix, access(prefix + candidate, F_OK) == 0 { continue }
             let url = folder.appendingPathComponent(candidate, isDirectory: false)
             guard url.deletingLastPathComponent().standardizedFileURL.path == folder.standardizedFileURL.path else {
                 throw DeskError.invalid("Unsafe file name.")
             }
             if !fileManager.fileExists(atPath: url.path) { return url }
+            if index == 1, folder.isFileURL, fileManager === FileManager.default {
+                prefix = folder.path + "/"
+            }
         }
         throw DeskError.invalid("Too many files with this name.")
     }
