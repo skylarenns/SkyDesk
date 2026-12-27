@@ -8,7 +8,7 @@ import Foundation
 /// text synced in either direction is also dropped, which covers apps that rewrite the clipboard unchanged.
 public struct ClipboardSync: Equatable {
     /// UTF-8 bytes per transfer. Control packets are capped at 64 KiB after JSON escaping, so this leaves room
-    /// even for text that escapes heavily; `fits` checks the real encoded size. Text only: no images or files.
+    /// even for text that escapes heavily; `fits` checks the encoded size when needed. Text only: no images or files.
     public static let maxBytes = 32 * 1_024
     private var changeCount: Int
     private var lastText: String?
@@ -36,7 +36,11 @@ public struct ClipboardSync: Equatable {
     public mutating func wroteRemote(changeCount count: Int) { changeCount = count }
 
     public static func fits(_ text: String) -> Bool {
-        guard text.utf8.count <= maxBytes else { return false }
+        let bytes = text.utf8.count
+        guard bytes <= maxBytes else { return false }
+        // JSON expands each UTF-8 byte at most sixfold (\u0000). At 10,000 bytes
+        // that leaves 5,536 bytes for the clipboard envelope in a 64 KiB payload.
+        if bytes <= 10_000 { return true }
         return (try? WirePacket.control(.clipboard(text)).encoded()) != nil
     }
 }
