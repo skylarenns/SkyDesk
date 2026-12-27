@@ -258,3 +258,37 @@ final class DeliveryLatenessTests: XCTestCase {
         XCTAssertNil(stats.snapshot(now: 4_000 * ms).lateAverageMS)
     }
 }
+
+final class RollingPercentileTests: XCTestCase {
+    func testMatchesStableSortAcrossRanksAndWindowSizes() {
+        for count in [1, 99, 100, 101, 200, 1200, 3300] {
+            let ordered = (0..<count).map(Double.init)
+            let mixed = (0..<count).map { Double(($0 * 73) % 101 - 50) }
+            for values in [ordered, Array(ordered.reversed()), mixed, mixed.map { max(0, $0) }] {
+                var samples = RollingSamples(span: 10)
+                for value in values { samples.add(value, at: 1) }
+                let sorted = values.sorted()
+                for fraction in [-0.1, 0, 0.5, 0.95, 0.99, 1, 1.1] {
+                    let rank = Int(ceil(fraction * Double(count)))
+                    let expected = sorted[min(count - 1, max(0, rank - 1))]
+                    XCTAssertEqual(samples.percentile(fraction, now: 1, minimumSamples: 1), expected)
+                }
+            }
+        }
+    }
+
+    func testGapsCompactionAndExtremes() {
+        var samples = RollingSamples(span: 100)
+        for time in 0..<1500 { samples.add(42, at: UInt64(time)) }
+        XCTAssertNil(samples.percentile(0.99, now: 1599, minimumSamples: 0))
+        for value in [Double.nan, .infinity, -.infinity, .greatestFiniteMagnitude,
+                      -0.0, 0.0, -.greatestFiniteMagnitude] {
+            samples.add(value, at: 1600)
+        }
+        XCTAssertNil(samples.percentile(0.99, now: 1600, minimumSamples: 5))
+        XCTAssertEqual(samples.percentile(0, now: 1600, minimumSamples: 4), -.greatestFiniteMagnitude)
+        XCTAssertEqual(samples.percentile(0.5, now: 1600, minimumSamples: 4)?.sign, .minus)
+        XCTAssertEqual(samples.percentile(0.99, now: 1699, minimumSamples: 4), .greatestFiniteMagnitude)
+        XCTAssertNil(samples.percentile(0.99, now: 1700, minimumSamples: 1))
+    }
+}
