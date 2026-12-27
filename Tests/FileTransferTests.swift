@@ -30,6 +30,18 @@ final class FileTransferTests: XCTestCase {
         XCTAssertEqual(try FileNames.uniqueURL(for: "photo.jpg", in: root).lastPathComponent, "photo 3.jpg")
         XCTAssertEqual(try FileNames.uniqueURL(for: "notes", in: root).lastPathComponent, "notes")
     }
+    func testChunkRoundTripAndPacketLimit() throws {
+        let chunk = FileChunk(id: UUID(), offset: 123_456_789, data: Data((0..<FileSender.chunkSize).map { UInt8($0 & 255) }))
+        let packet = chunk.packet()
+        XCTAssertNoThrow(try packet.encoded())
+        XCTAssertEqual(try FileChunk(packet: packet), chunk)
+        var parser = WireParser()
+        let wire = try packet.encoded()
+        var parsed: [WirePacket] = []
+        for start in stride(from: 0, to: wire.count, by: 64 * 1_024) { parsed += try parser.append(wire.subdata(in: start..<min(wire.count, start + 64 * 1_024))) }
+        XCTAssertEqual(parsed.count, 1); XCTAssertEqual(try FileChunk(packet: parsed[0]), chunk)
+        XCTAssertThrowsError(try WirePacket(kind: .file, payload: Data(count: FileSender.chunkSize + 65)).encoded())
+    }
     func testReceiveSlicePreservesBytesAndPublicIndexing() throws {
         let expected = FileChunk(id: UUID(), offset: 0, data: Data((0...255).map(UInt8.init)))
         var storage = Data(repeating: 0xff, count: 7)
@@ -46,18 +58,6 @@ final class FileTransferTests: XCTestCase {
         XCTAssertThrowsError(try FileChunk(receiving: WirePacket(kind: .file, payload: packet.payload.prefix(24))))
     }
 
-    func testChunkRoundTripAndPacketLimit() throws {
-        let chunk = FileChunk(id: UUID(), offset: 123_456_789, data: Data((0..<FileSender.chunkSize).map { UInt8($0 & 255) }))
-        let packet = chunk.packet()
-        XCTAssertNoThrow(try packet.encoded())
-        XCTAssertEqual(try FileChunk(packet: packet), chunk)
-        var parser = WireParser()
-        let wire = try packet.encoded()
-        var parsed: [WirePacket] = []
-        for start in stride(from: 0, to: wire.count, by: 64 * 1_024) { parsed += try parser.append(wire.subdata(in: start..<min(wire.count, start + 64 * 1_024))) }
-        XCTAssertEqual(parsed.count, 1); XCTAssertEqual(try FileChunk(packet: parsed[0]), chunk)
-        XCTAssertThrowsError(try WirePacket(kind: .file, payload: Data(count: FileSender.chunkSize + 65)).encoded())
-    }
     func testReceiverRejectsGapsOversizeAndShortFiles() throws {
         let receiver = FileReceiver(directory: root)
         let id = UUID()
