@@ -143,19 +143,27 @@ public struct AddressRace {
     private let count: Int
     private var answered: Set<Int> = []
     private var failed: Set<Int> = []
+    private var waiting: Set<Int> = []
     public init(count: Int) { self.count = count }
     public var best: Int? { answered.min() }
     public mutating func answered(_ index: Int) -> Step {
-        answered.insert(index)
+        guard !failed.contains(index), answered.insert(index).inserted else { return .wait }
+        waiting.remove(index)
         return settled ?? .waitBriefly
     }
     public mutating func failed(_ index: Int) -> Step {
-        failed.insert(index)
+        guard !answered.contains(index), failed.insert(index).inserted else { return .wait }
+        waiting.remove(index)
         return settled ?? .wait
     }
-    /// Decided once nothing newer than the best answer is still pending, or once everything failed.
+    /// A waiting route should never delay a choice, but can recover while the race is open.
+    public mutating func waiting(_ index: Int) -> Step {
+        guard !answered.contains(index), !failed.contains(index),
+              waiting.insert(index).inserted else { return .wait }
+        return settled ?? .wait
+    }
     private var settled: Step? {
-        if let best, (0..<best).allSatisfy(failed.contains) { return .choose(best) }
-        return failed.count >= count ? .choose(nil) : nil
+        if let best, (0..<best).allSatisfy({ failed.contains($0) || waiting.contains($0) }) { return .choose(best) }
+        return failed.count + waiting.count >= count ? .choose(nil) : nil
     }
 }
