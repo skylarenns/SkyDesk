@@ -108,6 +108,47 @@ final class FileTransferTests: XCTestCase {
         XCTAssertEqual(try FileManager.default.contentsOfDirectory(atPath: padDir.path).sorted(), ["evil.txt"])
         XCTAssertFalse(FileManager.default.fileExists(atPath: root.appendingPathComponent("Library").path))
     }
+    func testRejectedFileReleasesQueueAndLateCompletionCannotUnblockNextChunk() throws {
+        let url = root.appendingPathComponent("source")
+        let bytes = Data(repeating: 7, count: FileSender.chunkSize) + Data([42])
+        try bytes.write(to: url)
+        let queue = DispatchQueue(label: "file-rejection")
+        let engine = FileTransferEngine(directory: root, queue: queue, bytesPerSecond: 1e10)
+        defer { engine.close(reason: "done"); queue.sync {} }
+        let resumed = expectation(description: "replacement sent final chunk")
+        var chunks = [FileChunk]()
+        var callbacks = [(Bool) -> Void]()
+        engine.sendPacket = { packet, done in
+            chunks.append(try! FileChunk(packet: packet))
+            callbacks.append(done)
+            if chunks.count == 3 { resumed.fulfill() }
+        }
+        engine.send(fileAt: url)
+        engine.send(fileAt: url)
+        let first = try queue.sync { try XCTUnwrap(chunks.first?.id) }
+        engine.handle(try .control(.file(FileEvent(kind: .failed, id: first))))
+        let second = try queue.sync { () throws -> UUID in
+            XCTAssertEqual(chunks.count, 2)
+            return try XCTUnwrap(chunks.dropFirst().first?.id)
+        }
+        XCTAssertNotEqual(first, second)
+        // Let the rejected send finish while the replacement send is still in flight.
+        queue.sync { callbacks[0](false) }
+        let drained = expectation(description: "past the old pacing deadline")
+        queue.asyncAfter(deadline: .now() + 0.02) { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
+        engine.handle(try .control(.file(FileEvent(kind: .ack, id: second, bytes: UInt64(FileSender.chunkSize)))))
+        queue.sync {
+            XCTAssertEqual(chunks.count, 2)
+            callbacks[1](true)
+        }
+        wait(for: [resumed], timeout: 2)
+        queue.sync {
+            XCTAssertEqual(chunks.dropFirst().map(\.id), [second, second])
+            XCTAssertEqual(chunks.dropFirst().reduce(Data()) { $0 + $1.data }, bytes)
+        }
+    }
+
     func testClosingFailsActiveTransfersAndRemovesPartials() throws {
         let dir = root.appendingPathComponent("in")
         let engine = FileTransferEngine(directory: dir, queue: DispatchQueue(label: "x"))

@@ -238,7 +238,7 @@ public final class FileTransferEngine {
                 onProgress?(Progress(id: UUID(), name: FileNames.sanitized(item.name ?? item.url.lastPathComponent), size: 0, done: 0,
                                      outgoing: true, state: .failed(reason)))
             }
-            pending.removeAll(); current = nil; currentProgress = nil
+            pending.removeAll(); clearCurrent()
         }
     }
 
@@ -273,11 +273,11 @@ public final class FileTransferEngine {
             guard current?.id == event.id, var progress = currentProgress else { return }
             progress.done = progress.size; progress.state = .saved(event.name ?? progress.name)
             onProgress?(progress)
-            current = nil; currentProgress = nil; startNext()
+            clearCurrent(); startNext()
         case .failed:
             if current?.id == event.id, var progress = currentProgress {
                 progress.state = .failed(event.reason ?? "The other side stopped the transfer.")
-                onProgress?(progress); current = nil; currentProgress = nil; startNext()
+                onProgress?(progress); clearCurrent(); startNext()
             } else {
                 receiver.cancel(id: event.id)
                 if var progress = incoming.removeValue(forKey: event.id) {
@@ -285,6 +285,10 @@ public final class FileTransferEngine {
                 }
             }
         }
+    }
+    private func clearCurrent() {
+        current = nil; currentProgress = nil
+        pumping = false
     }
     private func startNext() {
         guard current == nil, !pending.isEmpty else { return }
@@ -320,8 +324,8 @@ public final class FileTransferEngine {
             sendPacket?(chunk.packet()) { [weak self] ok in
                 guard let self else { return }
                 self.queue.asyncAfter(deadline: started + delay) {
-                    self.pumping = false
                     guard !self.closed, self.current?.id == chunk.id else { return }
+                    self.pumping = false
                     if ok { self.pump() } else { self.failCurrent("The connection dropped while sending.") }
                 }
             }
@@ -332,7 +336,7 @@ public final class FileTransferEngine {
         guard let sender = current, var progress = currentProgress else { return }
         sendMessage?(.file(FileEvent(kind: .failed, id: sender.id, reason: reason)))
         progress.state = .failed(reason); onProgress?(progress)
-        current = nil; currentProgress = nil; startNext()
+        clearCurrent(); startNext()
     }
     private func failIncoming(_ id: UUID, _ reason: String) {
         receiver.cancel(id: id)
