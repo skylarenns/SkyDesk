@@ -58,17 +58,21 @@ final class WindowMigrator: @unchecked Sendable {
             guard self.active, !self.frozenNow else { return }
             var fixed = 0
             for pid in apps {
-                for element in self.windows(of: pid) {
-                    guard let frame = self.frame(of: element) else { continue }
+                guard !self.frozenNow else { return }
+                for element in self.windows(of: pid, sweeping: true) {
+                    guard !self.frozenNow else { return }
+                    guard let frame = self.frame(of: element, sweeping: true) else { continue }
                     let fine = strict ? WindowPlacement.isContained(frame, in: target) : WindowPlacement.isReachable(frame, in: target)
                     let index = self.entries.firstIndex { CFEqual($0.element, element) }
+                    guard !self.frozenNow else { return }
                     if fine {
                         // First strict pass: the origin change shifts coordinates of windows
                         // that were moved in step 1. Track where they actually are now.
                         if strict, let index { self.entries[index].placed = frame; self.entries[index].lastSeen = frame }
                         continue
                     }
-                    let placed = self.place(element, WindowPlacement.fit(frame, from: frame.union(target), into: target), shrinkFirst: true)
+                    let placed = self.place(element, WindowPlacement.fit(frame, from: frame.union(target), into: target), shrinkFirst: true, sweeping: true)
+                    guard !self.frozenNow else { return }
                     if let index { self.entries[index].placed = placed; self.entries[index].lastSeen = placed }
                     fixed += 1
                 }
@@ -141,7 +145,7 @@ final class WindowMigrator: @unchecked Sendable {
     }
 
     // MARK: Accessibility geometry
-    private func windows(of pid: pid_t) -> [AXUIElement] {
+    private func windows(of pid: pid_t, sweeping: Bool = false) -> [AXUIElement] {
         // Accessibility calls on our own process run in-process on this background thread,
         // and AppKit traps when a window frame is set off the main thread. The host's own
         // windows are moved with AppKit by MacDisplayController instead.
@@ -149,17 +153,26 @@ final class WindowMigrator: @unchecked Sendable {
         let app = AXUIElementCreateApplication(pid)
         AXUIElementSetMessagingTimeout(app, 0.25)
         guard let raw = attribute(app, kAXWindowsAttribute), let list = raw as? [AXUIElement] else { return [] }
-        return list.filter { window in
+        var movable: [AXUIElement] = []
+        for window in list {
+            if sweeping && frozenNow { return [] }
             AXUIElementSetMessagingTimeout(window, 0.25)
             guard (attribute(window, kAXRoleAttribute) as? String) == kAXWindowRole,
+                  !(sweeping && frozenNow),
                   (attribute(window, kAXMinimizedAttribute) as? Bool) != true,
-                  (attribute(window, "AXFullScreen") as? Bool) != true else { return false }
+                  !(sweeping && frozenNow),
+                  (attribute(window, "AXFullScreen") as? Bool) != true else { continue }
+            if sweeping && frozenNow { return [] }
             var settable: DarwinBoolean = false
-            return AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &settable) == .success && settable.boolValue
+            if AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &settable) == .success && settable.boolValue {
+                movable.append(window)
+            }
         }
+        return movable
     }
-    private func frame(of window: AXUIElement) -> CGRect? {
-        guard let position = attribute(window, kAXPositionAttribute), let size = attribute(window, kAXSizeAttribute),
+    private func frame(of window: AXUIElement, sweeping: Bool = false) -> CGRect? {
+        guard let position = attribute(window, kAXPositionAttribute),
+              !(sweeping && frozenNow), let size = attribute(window, kAXSizeAttribute),
               CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
         var point = CGPoint.zero; var extent = CGSize.zero
         guard AXValueGetValue(unsafeBitCast(position, to: AXValue.self), .cgPoint, &point),
@@ -168,15 +181,20 @@ final class WindowMigrator: @unchecked Sendable {
         return CGRect(origin: point, size: extent)
     }
     /// Returns the frame the app actually accepted (apps may enforce minimum sizes).
-    private func place(_ window: AXUIElement, _ frame: CGRect, shrinkFirst: Bool) -> CGRect {
+    private func place(_ window: AXUIElement, _ frame: CGRect, shrinkFirst: Bool, sweeping: Bool = false) -> CGRect {
         var point = frame.origin; var extent = frame.size
         guard let position = AXValueCreate(.cgPoint, &point), let size = AXValueCreate(.cgSize, &extent) else { return frame }
         // Size is clamped to the display the window is on, so set it on both sides of the move.
+        // Restore runs while frozen. Only sweeps should abandon pending AX writes.
+        if sweeping && frozenNow { return frame }
         if shrinkFirst { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, size) }
+        if sweeping && frozenNow { return frame }
         AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
+        if sweeping && frozenNow { return frame }
         AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, size)
         if !shrinkFirst { AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position) }
-        return self.frame(of: window) ?? frame
+        if sweeping && frozenNow { return frame }
+        return self.frame(of: window, sweeping: sweeping) ?? frame
     }
     private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
