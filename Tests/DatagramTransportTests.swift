@@ -121,7 +121,14 @@ final class DatagramTransportTests: XCTestCase {
         let counted = expectation(description: "counters")
         if let sender { sender.drainCounters { resent = $0.resent; paritySent = $0.parity; counted.fulfill() } } else { counted.fulfill() }
         wait(for: [counted], timeout: 3)
-        padQueue.sync { receiver.detach() }
+        let drained = expectation(description: "recovery parks after delivery")
+        padQueue.asyncAfter(deadline: .now() + .milliseconds(50)) {
+            XCTAssertEqual(receiver.statistics.waiting, 0)
+            XCTAssertFalse(receiver.recoveryArmed)
+            receiver.detach()
+            drained.fulfill()
+        }
+        wait(for: [drained], timeout: 2)
         sender?.close(); listener.cancel(); relay.stop()
         XCTAssertTrue(intact, "a frame arrived with the wrong bytes")
         return (padQueue.sync { released }, resent, relay.dropped, padQueue.sync { fallback }, paritySent, receiver.rebuilt)
