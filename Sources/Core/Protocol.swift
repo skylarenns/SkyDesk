@@ -419,12 +419,19 @@ public final class FrameWindow {
         guard !feedbackSamples.isEmpty else { return 0 }
         return Double(feedbackSamples.reduce(0, +)) / Double(feedbackSamples.count) / 1_000_000
     }
+    private var capacityWake: (() -> Void)?
     public func reserve(now: UInt64 = monotonicNanos()) -> UInt64? {
+        reserve(now: now, wakeOnAck: nil)
+    }
+    // Register atomically with a failed reservation so a concurrent ACK cannot be missed.
+    func reserve(now: UInt64, wakeOnAck: (() -> Void)?) -> UInt64? {
         lock.lock(); defer { lock.unlock() }
+        capacityWake = wakeOnAck
         guard outstanding.count < limit else { return nil }
         // Stop feeding a delayed pipeline instead of building an unbounded queue behind it.
         if frameInterval != nil, let oldest = outstanding.values.min(), now >= oldest,
            now - oldest > 120_000_000 { return nil }
+        capacityWake = nil
         next &+= 1; outstanding[next] = now; return next
     }
     /// The frame left the encoder and was handed to the network (for BitrateController).
@@ -441,11 +448,15 @@ public final class FrameWindow {
         return value
     }
     public func acknowledge(_ sequence: UInt64, now: UInt64 = monotonicNanos()) {
-        lock.lock(); defer { lock.unlock() }
+        var wake: (() -> Void)?
+        lock.lock()
+        defer { lock.unlock(); wake?() }
         if let handed = handedOver.removeValue(forKey: sequence), now >= handed.at {
             transitTotal += now - handed.at; transitCount += 1; transitBytes += handed.bytes
         }
         guard let sent = outstanding.removeValue(forKey: sequence), now >= sent, let frameInterval else { return }
+        wake = capacityWake
+        capacityWake = nil
         feedbackSamples.append(now - sent)
         if feedbackSamples.count > 64 { feedbackSamples.removeFirst() }
         // The recent minimum estimates propagation + codec work; queueing spikes must not inflate the window.
@@ -460,6 +471,7 @@ public final class FrameWindow {
     }
     public func reset() {
         lock.lock(); defer { lock.unlock() }
+        capacityWake = nil
         outstanding.removeAll(); feedbackSamples.removeAll(); limit = capacity
         handedOver.removeAll(); transitTotal = 0; transitCount = 0; transitBytes = 0
     }
