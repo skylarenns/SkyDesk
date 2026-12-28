@@ -305,9 +305,7 @@ final class InputInjector {
             handle(InputEvent(kind: .key, keyCode: 40, isDown: true))
             handle(InputEvent(kind: .key, keyCode: 40, isDown: false)); return
         }
-        var chunk: [UniChar] = []
-        func post() {
-            guard !chunk.isEmpty else { return }
+        forEachTextChunk(text) { chunk in
             for down in [true, false] {
                 let event = CGEvent(keyboardEventSource: nil, virtualKey: 0, keyDown: down)
                 event?.flags = []
@@ -316,14 +314,7 @@ final class InputInjector {
                 }
                 Self.post(event)
             }
-            chunk.removeAll(keepingCapacity: true)
         }
-        for scalar in text.unicodeScalars {
-            let units = Array(String(scalar).utf16)
-            if chunk.count + units.count > 20 { post() }
-            chunk.append(contentsOf: units)
-        }
-        post()
     }
     private static func post(_ event: CGEvent?) {
         guard let event else { return }
