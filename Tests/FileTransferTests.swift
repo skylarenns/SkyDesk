@@ -147,6 +147,24 @@ final class ClipboardSyncTests: XCTestCase {
         XCTAssertFalse(mac.localChanged(changeCount: 12))
         XCTAssertFalse(mac.incoming("from iPad"), "duplicate delivery is ignored")
     }
+    func testClipboardFitsMatchesWireEncoding() throws {
+        let envelope = try WirePacket.control(.clipboard("")).payload.count
+        let limit = WireParser.limit(.control)
+        XCTAssertLessThanOrEqual(envelope + 6 * 10_000, limit)
+        let escapedLimit = (limit - envelope) / 6
+        let samples = (0...31).map { String(UnicodeScalar($0)!) } + ["\u{7f}", "\"", "\\", "/", "é", "界", "🧑‍💻", "e\u{301}"]
+        for sample in samples {
+            for size in [9_999, 10_000, 10_001, escapedLimit, escapedLimit + 1,
+                         ClipboardSync.maxBytes, ClipboardSync.maxBytes + 1] {
+                let width = sample.utf8.count
+                let text = String(repeating: sample, count: size / width) + String(repeating: "a", count: size % width)
+                let packet = try WirePacket.control(.clipboard(text))
+                XCTAssertEqual(ClipboardSync.fits(text), size <= ClipboardSync.maxBytes && packet.payload.count <= limit,
+                               "Sample \(sample.debugDescription), \(size) bytes")
+            }
+        }
+    }
+
     func testLimitsAndEmptyText() {
         var sync = ClipboardSync(changeCount: 0)
         XCTAssertNil(sync.outgoing(nil)); XCTAssertNil(sync.outgoing(""))
