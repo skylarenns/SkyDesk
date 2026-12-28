@@ -122,7 +122,8 @@ private struct PadRootView: View {
     var body: some View {
         Group {
             if let info = client.info {
-                StreamView(client: client, info: info)
+                StreamView(client: client, info: info, source: client.staging)
+                    .id(ObjectIdentifier(client.staging))
             } else if let label = client.autoConnectLabel {
                 ConnectingView(label: label) { client.cancelConnecting() }
             } else {
@@ -304,6 +305,7 @@ private struct HostCard: View {
 private struct StreamView: View {
     @ObservedObject var client: ClientModel
     let info: StreamInfo
+    let source: FileStaging
     /// Starts folded (build 55): only the clock, network, battery and, when there is one, the update button.
     @State private var expanded = false
     @State private var controlsFrame = CGRect.zero
@@ -351,7 +353,7 @@ private struct StreamView: View {
         .persistentSystemOverlays(.hidden).ignoresSafeArea(.keyboard)
         .onPreferenceChange(ControlsFramePreference.self) { controlsFrame = $0 }
         .fileImporter(isPresented: $pickingFiles, allowedContentTypes: [.item], allowsMultipleSelection: true) { result in
-            if case .success(let urls) = result { client.sendFiles(urls) }
+            if case .success(let urls) = result { client.sendFiles(urls, from: source) }
         }
         .onDrop(of: [.item], isTargeted: $dropTargeted) { providers in receive(providers); return true }
         .sheet(isPresented: $showingUpdate) { UpdateSheet(client: client) }
@@ -411,15 +413,15 @@ private struct StreamView: View {
     private func receive(_ providers: [NSItemProvider]) {
         for provider in providers {
             provider.loadFileRepresentation(forTypeIdentifier: UTType.item.identifier) { url, _ in
-                guard let url else { return }
+                guard let url, source.active else { return }
                 // The provided file is deleted when this callback returns, so copy it first.
                 let name = provider.suggestedName.map { $0 + (url.pathExtension.isEmpty || $0.hasSuffix("." + url.pathExtension) ? "" : "." + url.pathExtension) }
                     ?? url.lastPathComponent
                 let copy = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
                 try? FileManager.default.createDirectory(at: copy, withIntermediateDirectories: true)
                 let target = copy.appendingPathComponent(FileNames.sanitized(name))
-                guard (try? FileManager.default.copyItem(at: url, to: target)) != nil else { return }
-                DispatchQueue.main.async { client.sendFiles([target]); try? FileManager.default.removeItem(at: copy) }
+                guard (try? FileManager.default.copyItem(at: url, to: target)) != nil else { FileStaging.discard([copy]); return }
+                DispatchQueue.main.async { client.sendFiles([target], from: source, temporaryDirectories: [copy]) }
             }
         }
     }

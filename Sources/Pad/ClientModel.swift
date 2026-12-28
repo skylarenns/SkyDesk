@@ -324,7 +324,7 @@ final class ClientModel: ObservableObject {
     private var files: SecureChannel?
     private var fileEngine: FileTransferEngine?
     /// Files shared to SkyDesk before a Mac was connected; sent as soon as the file channel opens.
-    private var queuedFiles: [URL] = []
+    private(set) var staging = FileStaging()
     static let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
     private static let outbox = FileManager.default.temporaryDirectory.appendingPathComponent("Outbox", isDirectory: true)
     @Published var showStats = UserDefaults.standard.object(forKey: "showStats") as? Bool ?? true {
@@ -544,7 +544,12 @@ final class ClientModel: ObservableObject {
             let derived = await Task.detached(priority: .userInitiated) { try? PairingPassword.deriveKey(typed) }.value
             guard token == attempt else { return }
             connecting = false
-            guard let derived else { status = "That password can't be used."; return }
+            guard let derived else {
+                staging.cancel()
+                staging = FileStaging()
+                status = "That password can't be used."
+                return
+            }
             start(ConnectTarget(endpoint: endpoint, label: label, address: nearby == nil ? address : nil,
                                 serviceName: nearby?.name, key: derived, cableFirst: nearby != nil && preferCable), automatic: false)
         }
@@ -745,6 +750,7 @@ final class ClientModel: ObservableObject {
                         self.checkClipboard()
                     }
                     if agreed & StreamFeature.fileTransfer != 0 { self.openFiles(endpoint: endpoint, credential: credential, session: session) }
+                    else if !self.staging.waiting.isEmpty { self.rejectFiles(self.staging.drain()) }
                     if agreed & StreamFeature.audio != 0, self.playMacSound { self.openAudio(endpoint: endpoint, credential: credential, session: session) }
                     self.micEndpoint = (endpoint, credential, session)
                     self.startMicrophoneIfWanted()
@@ -935,6 +941,8 @@ final class ClientModel: ObservableObject {
         endSession(reason: reason)
     }
     private func endSession(reason: String?, keepDeadline: Bool = false) {
+        staging.cancel()
+        staging = FileStaging()
         token = UUID()
         if fullColourUnproven {
             // The session ended before a single 4:4:4 frame reached the screen: don't walk into that again.
@@ -1203,7 +1211,7 @@ final class ClientModel: ObservableObject {
     }
     func getClipboard() { control?.send(.clipboardRequest) }
     var clipboardSyncing: Bool { clipboard != nil }
-    var queuedFileCount: Int { queuedFiles.count }
+    var queuedFileCount: Int { staging.waiting.count }
 
     // MARK: Wireless updates
 
@@ -1402,7 +1410,7 @@ final class ClientModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self, self.token == session else { return }
                 self.filesReady = true
-                let waiting = self.queuedFiles; self.queuedFiles = []
+                let waiting = self.staging.drain()
                 waiting.forEach { self.fileEngine?.send(fileAt: $0) }
             }
         }
@@ -1411,6 +1419,7 @@ final class ClientModel: ObservableObject {
             engine.close(reason: reason ?? "File connection closed.")
             DispatchQueue.main.async {
                 guard let self, self.token == session else { return }
+                self.staging.cancel()
                 self.filesReady = false; self.files = nil; self.fileEngine = nil
             }
         }
@@ -1424,34 +1433,33 @@ final class ClientModel: ObservableObject {
             if name.hasSuffix(".mobileconfig") { updateState = .certificateArrived; certificateName = name }
             else { notice = "Received \(name). It's in the Files app under On My iPad › SkyDesk." }
         }
-        if progress.outgoing, progress.state != .active, let url = outboxURL(progress.name) { try? FileManager.default.removeItem(at: url) }
+        if progress.outgoing, progress.state != .active { FileStaging.discard([Self.outbox.appendingPathComponent(progress.name, isDirectory: false)]) }
     }
-    private func outboxURL(_ name: String) -> URL? {
-        let url = Self.outbox.appendingPathComponent(name)
-        return FileManager.default.fileExists(atPath: url.path) ? url : nil
+    private func rejectFiles(_ files: [URL]) {
+        FileStaging.discard(files)
+        notice = "This Mac needs the SkyDesk update (or has file transfers turned off) to receive files."
     }
-    /// Copies each file into a private outbox first (security-scoped URLs from Files or the share sheet stop being
-    /// readable later), then sends it now or as soon as a Mac is connected.
-    func sendFiles(_ urls: [URL]) {
-        var staged: [URL] = []
-        for url in urls {
-            let scoped = url.startAccessingSecurityScopedResource()
-            defer { if scoped { url.stopAccessingSecurityScopedResource() } }
-            do {
-                try FileManager.default.createDirectory(at: Self.outbox, withIntermediateDirectories: true)
-                let copy = try FileNames.uniqueURL(for: url.lastPathComponent, in: Self.outbox)
-                try FileManager.default.copyItem(at: url, to: copy)
-                staged.append(copy)
-            } catch { notice = "Couldn't read \(url.lastPathComponent): \(error.localizedDescription)" }
+
+    func sendFiles(_ urls: [URL], from source: FileStaging? = nil, temporaryDirectories: [URL] = []) {
+        guard source == nil || source === staging, staging.active else {
+            FileStaging.discard(temporaryDirectories)
+            notice = "File connection ended. Reconnect and try again."
+            return
         }
-        guard !staged.isEmpty else { return }
-        if filesReady, let fileEngine { staged.forEach { fileEngine.send(fileAt: $0) } }
-        else if info != nil, fileEngine == nil, (info?.features ?? 0) & StreamFeature.fileTransfer == 0 {
-            staged.forEach { try? FileManager.default.removeItem(at: $0) }
-            notice = "This Mac needs the SkyDesk update (or has file transfers turned off) to receive files."
-        } else {
-            queuedFiles += staged
-            if info == nil { notice = "Connect to your Mac and \(staged.count == 1 ? "the file" : "the files") will be sent automatically." }
+        staging.stage(urls, in: Self.outbox, temporaryDirectories: temporaryDirectories) { [weak self] staged, failure in
+            guard let self else { FileStaging.discard(staged); return }
+            if let failure { self.notice = failure }
+            guard !staged.isEmpty else { return }
+            if self.filesReady, let engine = self.fileEngine {
+                staged.forEach { engine.send(fileAt: $0) }
+            } else if self.info != nil, self.fileEngine == nil {
+                self.rejectFiles(staged)
+            } else {
+                self.staging.enqueue(staged)
+                if self.info == nil, failure == nil {
+                    self.notice = "Connect to your Mac and \(staged.count == 1 ? "the file" : "the files") will be sent automatically."
+                }
+            }
         }
     }
     private func tick() {
