@@ -2,6 +2,7 @@ import AVFoundation
 import SwiftUI
 import Network
 import UIKit
+import os
 
 struct DiscoveredHost: Identifiable {
     let id: String
@@ -22,6 +23,7 @@ struct ConnectTarget {
     var cableFirst = false
     /// This iPad's own key for that Mac, if it has been issued one (build 37). Preferred over the password key.
     var device: PairingCredential? = nil
+    var savedHostID: UUID? = nil
 }
 
 /// Asks several addresses at once whether SkyDesk answers there: a plain TCP connection to its port, closed at
@@ -409,13 +411,13 @@ final class ClientModel: ObservableObject {
             guard let self, self.probe === probe else { return }
             self.probe = nil
             guard self.info == nil, !self.connecting else { return }
-            // Nothing answered yet (the Mac may still be waking): keep trying the newest until the deadline.
-            self.start(candidates[answered ?? 0], automatic: true)
+            let target = candidates[answered ?? 0]
+            self.start(target, automatic: true, retryHost: target.savedHostID)
         }
     }
     /// Remembered Macs with a saved password, newest first.
     private var automaticTargets: [ConnectTarget] {
-        recents.entries.filter { credential(for: $0) != nil }.compactMap { target(for: $0) }
+        recents.entries.compactMap { target(for: $0, allowLast: false) }
     }
     /// After a lost link or a return to the app: the address that just worked may be the wrong one now
     /// (left home, joined the VPN), so with several remembered addresses they are all asked again.
@@ -450,10 +452,10 @@ final class ClientModel: ObservableObject {
     private var lastCredential: PairingKey? { (try? PairingStore.load(account: RecentHostList.lastCredentialAccount)) ?? nil }
     func hasCredential(_ recent: RecentHost) -> Bool { credential(for: recent) != nil || lastCredential != nil }
 
-    private func target(for recent: RecentHost) -> ConnectTarget? {
-        guard let key = credential(for: recent) ?? lastCredential, let endpoint = Self.endpoint(recent.address) else { return nil }
+    private func target(for recent: RecentHost, allowLast: Bool = true) -> ConnectTarget? {
+        guard let key = credential(for: recent) ?? (allowLast ? lastCredential : nil), let endpoint = Self.endpoint(recent.address) else { return nil }
         return ConnectTarget(endpoint: endpoint, label: recent.name, address: recent.address, serviceName: recent.serviceName, key: key,
-                             device: recent.hostID.flatMap(Self.deviceCredential(host:)))
+                             device: recent.hostID.flatMap(Self.deviceCredential(host:)), savedHostID: recent.hostID)
     }
     /// This iPad's identifier in every Mac's list of paired iPads.
     static let deviceID: UUID = {
@@ -568,7 +570,7 @@ final class ClientModel: ObservableObject {
 
     // MARK: Session
 
-    private func start(_ target: ConnectTarget, automatic: Bool) {
+    private func start(_ target: ConnectTarget, automatic: Bool, retryHost: UUID? = nil) {
         guard info == nil else { return }
         pairAgainOffer = nil; pairAgainTarget = nil
         probe?.cancel(); probe = nil
@@ -577,7 +579,7 @@ final class ClientModel: ObservableObject {
             autoConnectLabel = target.label
             if autoDeadline == nil { armAutoDeadline(label: target.label) }
         }
-        open(target, cableFirst: target.cableFirst)
+        open(target, cableFirst: target.cableFirst, retryHost: retryHost)
     }
     /// True on the first launch of a new build (the Mac is usually restarting into its own update right then).
     private static let launchedNewBuild: Bool = {
@@ -605,8 +607,26 @@ final class ClientModel: ObservableObject {
         autoDeadlineWork?.cancel(); autoDeadlineWork = nil; autoDeadline = nil; autoConnectLabel = nil
     }
 
+    private func retry(_ target: ConnectTarget, host: UUID?, deadline: Date) {
+        guard probe == nil, Date() < deadline else { return }
+        guard let host else { open(target, cableFirst: false); return }
+        let routes = recents.addresses(for: host).compactMap { self.target(for: $0, allowLast: false) }
+        guard let timeout = AutoConnect.retryProbeTimeout(count: routes.count, remaining: deadline.timeIntervalSinceNow) else {
+            if Date() < deadline { open(target, cableFirst: false, retryHost: host) }
+            return
+        }
+        let probe = AddressProbe()
+        self.probe = probe
+        probe.start(routes.map(\.endpoint), timeout: timeout) { [weak self, weak probe] answer in
+            guard let self, let probe, self.probe === probe else { return }
+            self.probe = nil
+            guard self.autoDeadline == deadline, Date() < deadline, !self.connecting, self.info == nil else { return }
+            self.open(answer.map { routes[$0] } ?? target, cableFirst: false, retryHost: host)
+        }
+    }
+
     /// A USB cable between the iPad and the Mac is a sub-millisecond link, so it is tried before Wi-Fi when enabled.
-    private func open(_ target: ConnectTarget, cableFirst: Bool, passwordOnly: Bool = false) {
+    private func open(_ target: ConnectTarget, cableFirst: Bool, passwordOnly: Bool = false, retryHost: UUID? = nil) {
         // This iPad's own key when it has one; the password key otherwise, or when the Mac refused the own key.
         let credential = (passwordOnly ? nil : target.device) ?? .password(target.key)
         let usingDeviceKey = credential.identity != PairingPassword.pskIdentity
@@ -660,11 +680,17 @@ final class ClientModel: ObservableObject {
         if localPointer { features |= StreamFeature.localCursor }
         if datagramVideo { features |= StreamFeature.datagramVideo }
         if sharperColour, Self.canDecodeFullColour, !UserDefaults.standard.bool(forKey: Self.colourFailedKey) { features |= StreamFeature.chroma444 }
+        // Either transport completing TLS pins subsequent retries to this route.
+        let authenticated = OSAllocatedUnfairLock(initialState: false)
         control.onReady = { [weak control] in
+            authenticated.withLock { $0 = true }
             control?.send(.hello(Hello(session: session, role: .control, display: display, features: features, appBuild: Self.ownBuild,
                                        device: Self.deviceID, deviceName: deviceName)))
         }
-        video.onReady = { [weak video] in video?.send(.hello(Hello(session: session, role: .video))) }
+        video.onReady = { [weak video] in
+            authenticated.withLock { $0 = true }
+            video?.send(.hello(Hello(session: session, role: .video)))
+        }
         let statistics = mailbox.statistics
         control.onPacket = { [weak self, weak control] packet in
             let message: Result<ControlMessage, Error> = Result { try packet.controlMessage() }
@@ -839,9 +865,11 @@ final class ClientModel: ObservableObject {
                 self.endSession(reason: reason ?? "Your Mac ended the session.", keepDeadline: fallBack || retryDeadline != nil)
                 if fallBack { self.open(target, cableFirst: false); return }
                 if let deadline = retryDeadline {
+                    let retryToken = self.token
                     DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { [weak self] in
-                        guard let self, self.autoDeadline == deadline, !self.connecting, self.info == nil else { return }
-                        self.open(target, cableFirst: false)
+                        guard let self, self.token == retryToken, self.autoDeadline == deadline, !self.connecting, self.info == nil else { return }
+                        let pinned = authenticated.withLock { $0 } || reason == DeskNetwork.weakExchangeMessage
+                        self.retry(target, host: pinned ? nil : retryHost, deadline: deadline)
                     }
                     return
                 }
