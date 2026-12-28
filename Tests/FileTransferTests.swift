@@ -69,6 +69,22 @@ final class FileTransferTests: XCTestCase {
         XCTAssertEqual(parsed.count, 1); XCTAssertEqual(try FileChunk(packet: parsed[0]), chunk)
         XCTAssertThrowsError(try WirePacket(kind: .file, payload: Data(count: FileSender.chunkSize + 65)).encoded())
     }
+    func testReceiveSlicePreservesBytesAndPublicIndexing() throws {
+        let expected = FileChunk(id: UUID(), offset: 0, data: Data((0...255).map(UInt8.init)))
+        var storage = Data(repeating: 0xff, count: 7)
+        storage.append(expected.packet().payload)
+        let packet = WirePacket(kind: .file, payload: storage.dropFirst(7))
+        XCTAssertEqual(packet.payload.startIndex, 7)
+        let decoded = try FileChunk(packet: packet)
+        XCTAssertEqual(decoded.data.startIndex, 0)
+        XCTAssertEqual(decoded, expected)
+        let receiver = FileReceiver(directory: root)
+        try receiver.offer(id: expected.id, name: "slice.bin", size: UInt64(expected.data.count))
+        try receiver.write(FileChunk(receiving: packet))
+        XCTAssertEqual(try Data(contentsOf: receiver.complete(id: expected.id)), expected.data)
+        XCTAssertThrowsError(try FileChunk(receiving: WirePacket(kind: .file, payload: packet.payload.prefix(24))))
+    }
+
     func testReceiverRejectsGapsOversizeAndShortFiles() throws {
         let receiver = FileReceiver(directory: root)
         let id = UUID()
