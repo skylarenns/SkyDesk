@@ -1,0 +1,49 @@
+import XCTest
+@testable import SkyDeskCore
+
+final class FileTransferTrackingTests: XCTestCase {
+    func testLongSessionReleasesTrackingAndSendsCompletionOnce() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("source")
+        try Data([1]).write(to: file)
+        let queue = DispatchQueue(label: "transfer.tracking")
+        let engine = FileTransferEngine(directory: directory, queue: queue)
+        let finished = DispatchSemaphore(value: 0)
+        var completions = 0
+        engine.sendPacket = { [weak engine] packet, reply in
+            let chunk = try! FileChunk(packet: packet)
+            reply(true)
+            engine?.handle(try! .control(.file(FileEvent(kind: .ack, id: chunk.id, bytes: 1))))
+        }
+        engine.sendMessage = { [weak engine] message in
+            guard case .file(let event) = message, event.kind == .complete else { return }
+            completions += 1
+            engine?.handle(try! .control(.file(FileEvent(kind: .ack, id: event.id, bytes: 1))))
+            let result: FileEvent.Kind = completions.isMultiple(of: 2) ? .saved : .failed
+            engine?.handle(try! .control(.file(FileEvent(kind: result, id: event.id))))
+        }
+        engine.onProgress = { progress in
+            if progress.outgoing && progress.state != .active { finished.signal() }
+        }
+        for index in 1...256 {
+            let id = UUID()
+            engine.handle(try .control(.file(FileEvent(kind: .offer, id: id, name: "in-\(index)", size: 1))))
+            engine.handle(FileChunk(id: id, offset: 0, data: Data([1])).packet())
+            engine.handle(try .control(.file(FileEvent(kind: index.isMultiple(of: 2) ? .complete : .failed, id: id))))
+            engine.send(fileAt: file)
+            guard finished.wait(timeout: .now() + 3) == .success else { return XCTFail("Transfer stalled") }
+        }
+        queue.sync {
+            XCTAssertEqual(completions, 256)
+            XCTAssertEqual(engine.trackingEntryCount, 0)
+        }
+        let id = UUID()
+        engine.handle(try .control(.file(FileEvent(kind: .offer, id: id, name: "pending", size: 1))))
+        engine.handle(FileChunk(id: id, offset: 0, data: Data([1])).packet())
+        queue.sync { XCTAssertEqual(engine.trackingEntryCount, 1) }
+        engine.close(reason: "Disconnected")
+        queue.sync { XCTAssertEqual(engine.trackingEntryCount, 0) }
+    }
+}

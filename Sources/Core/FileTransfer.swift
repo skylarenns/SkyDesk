@@ -190,7 +190,13 @@ public final class FileTransferEngine {
     private let receiver: FileReceiver
     private let bytesPerSecond: Double
     private var pending: [(url: URL, name: String?)] = []
-    private var current: FileSender?
+    private var current: FileSender? {
+        didSet {
+            guard let id = oldValue?.id, id != current?.id else { return }
+            lastReport.removeValue(forKey: id)
+            completeSent.remove(id)
+        }
+    }
     private var currentProgress: Progress?
     private var pumping = false
     private var incoming: [UUID: Progress] = [:]
@@ -233,6 +239,8 @@ public final class FileTransferEngine {
             receiver.cancelAll()
             for (_, var progress) in incoming { progress.state = .failed(reason); onProgress?(progress) }
             incoming.removeAll()
+            lastReport.removeAll()
+            completeSent.removeAll()
             if var progress = currentProgress { progress.state = .failed(reason); onProgress?(progress) }
             for item in pending {
                 onProgress?(Progress(id: UUID(), name: FileNames.sanitized(item.name ?? item.url.lastPathComponent), size: 0, done: 0,
@@ -254,7 +262,7 @@ public final class FileTransferEngine {
                 sendMessage?(.file(FileEvent(kind: .failed, id: event.id, reason: error.localizedDescription)))
             }
         case .complete:
-            guard var progress = incoming.removeValue(forKey: event.id) else { return }
+            guard var progress = removeIncoming(event.id) else { return }
             do {
                 let url = try receiver.complete(id: event.id)
                 progress.done = progress.size; progress.state = .saved(url.lastPathComponent)
@@ -280,7 +288,7 @@ public final class FileTransferEngine {
                 onProgress?(progress); current = nil; currentProgress = nil; startNext()
             } else {
                 receiver.cancel(id: event.id)
-                if var progress = incoming.removeValue(forKey: event.id) {
+                if var progress = removeIncoming(event.id) {
                     progress.state = .failed(event.reason ?? "Stopped."); onProgress?(progress)
                 }
             }
@@ -337,8 +345,15 @@ public final class FileTransferEngine {
     private func failIncoming(_ id: UUID, _ reason: String) {
         receiver.cancel(id: id)
         sendMessage?(.file(FileEvent(kind: .failed, id: id, reason: reason)))
-        if var progress = incoming.removeValue(forKey: id) { progress.state = .failed(reason); onProgress?(progress) }
+        if var progress = removeIncoming(id) { progress.state = .failed(reason); onProgress?(progress) }
     }
+    private func removeIncoming(_ id: UUID) -> Progress? {
+        lastReport.removeValue(forKey: id)
+        return incoming.removeValue(forKey: id)
+    }
+    /// Read on the engine queue.
+    var trackingEntryCount: Int { lastReport.count + completeSent.count }
+
     private func updateIncoming(_ id: UUID, done: UInt64) {
         guard var progress = incoming[id] else { return }
         progress.done = done; incoming[id] = progress
