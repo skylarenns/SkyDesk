@@ -320,9 +320,23 @@ public final class FileTransferEngine {
         watchdog?.cancel()
         watchdog = nil
     }
+    private var draining = false
     private func startNext() {
-        guard current == nil, !pending.isEmpty else { return }
-        let item = pending.removeFirst()
+        // A synchronous first-read failure can call back through failCurrent().
+        guard !draining, current == nil, !pending.isEmpty else { return }
+        draining = true
+        var consumed = 0
+        defer {
+            pending.removeFirst(consumed)
+            draining = false
+        }
+        while current == nil, consumed < pending.count {
+            let item = pending[consumed]
+            consumed += 1
+            start(item)
+        }
+    }
+    private func start(_ item: (url: URL, name: String?)) {
         do {
             let sender = try FileSender(url: item.url, name: item.name)
             current = sender
@@ -341,7 +355,6 @@ public final class FileTransferEngine {
         } catch {
             onProgress?(Progress(id: UUID(), name: FileNames.sanitized(item.name ?? item.url.lastPathComponent), size: 0, done: 0,
                                  outgoing: true, state: .failed(error.localizedDescription)))
-            startNext()
         }
     }
     /// Sends one chunk, then waits long enough to hold the paced rate before the next one.
