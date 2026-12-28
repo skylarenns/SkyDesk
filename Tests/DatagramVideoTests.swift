@@ -79,6 +79,34 @@ final class DatagramVideoTests: XCTestCase {
         XCTAssertLessThanOrEqual(DatagramPacket.data(frame: 1, index: 0, count: 1, payload: Data(count: DatagramPacket.payloadSize)).encoded().count, 1_200)
     }
 
+    func testPacketHeadersAtUnalignedSliceOffsets() throws {
+        var random = Lottery(state: 137)
+        for offset in 1...16 {
+            let frame = random.next()
+            let payload = Data((0..<DatagramPacket.payloadSize).map { _ in UInt8(truncatingIfNeeded: random.next()) })
+            let packets: [(DatagramPacket, Int)] = [
+                (.data(frame: frame, index: 256, count: 257, payload: payload), 14),
+                (.parity(frame: frame, group: 32, count: 257, groupSize: 8, lastLength: 513, payload: payload), 17),
+                (.nack([.init(frame: frame, range: nil), .init(frame: ~frame, range: 256...513)]), 26),
+                (.hello(UUID()), 17), (.ready(UUID()), 17)
+            ]
+            for (packet, minimum) in packets {
+                let wire = packet.encoded()
+                let slice = (Data(count: offset) + wire + Data(count: 32)).dropFirst(offset).prefix(wire.count)
+                let decoded = try XCTUnwrap(DatagramPacket(slice))
+                XCTAssertEqual(decoded, packet)
+                XCTAssertEqual(decoded.encoded(), wire)
+                for length in 0..<minimum { XCTAssertNil(DatagramPacket(slice.prefix(length))) }
+                XCTAssertNil(DatagramPacket(wire + Data([0])))
+                switch decoded {
+                case .data(_, _, _, let bytes), .parity(_, _, _, _, _, let bytes):
+                    XCTAssertEqual(bytes.startIndex, 0)
+                default: break
+                }
+            }
+        }
+    }
+
     func testAFrameArrivingInAnyOrderIsReleasedWholeAndInSequence() {
         var send = DatagramSendBuffer()
         let first = Data((0..<3_000).map { UInt8(truncatingIfNeeded: $0) }), second = Data(repeating: 7, count: 500)

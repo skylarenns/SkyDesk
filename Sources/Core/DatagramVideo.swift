@@ -56,7 +56,18 @@ public enum DatagramPacket: Equatable {
     }
     public init?(_ data: Data) {
         guard let type = data.first else { return nil }
-        let body = data.dropFirst()
+        guard let packet = data.withUnsafeBytes({ (bytes: UnsafeRawBufferPointer) -> DatagramPacket? in
+            Self.decode(type: type, body: UnsafeRawBufferPointer(rebasing: bytes.dropFirst()))
+        }) else { return nil }
+        self = packet
+    }
+
+    // Each case bounds the entire header before any unaligned, body-relative reads.
+    // Copy only the payload so queued pieces cannot retain a larger receive buffer.
+    private static func decode(type: UInt8, body: UnsafeRawBufferPointer) -> DatagramPacket? {
+        func integer<T: FixedWidthInteger>(at offset: Int, as type: T.Type) -> T {
+            T(bigEndian: body.loadUnaligned(fromByteOffset: offset, as: type))
+        }
         func session() -> UUID? {
             guard body.count == 16 else { return nil }
             let b = [UInt8](body)
@@ -65,34 +76,32 @@ public enum DatagramPacket: Equatable {
         switch type {
         case 1:
             guard body.count > 12 else { return nil }
-            let bytes = Data(body)
-            let index = Int(bytes.integer(at: 8, as: UInt16.self)), count = Int(bytes.integer(at: 10, as: UInt16.self))
-            guard count >= 1, count <= Self.maximumPieces, index < count, bytes.count - 12 <= Self.payloadSize else { return nil }
-            self = .data(frame: bytes.integer(at: 0, as: UInt64.self), index: index, count: count, payload: bytes.subdata(in: 12..<bytes.count))
+            let index = Int(integer(at: 8, as: UInt16.self)), count = Int(integer(at: 10, as: UInt16.self))
+            guard count >= 1, count <= Self.maximumPieces, index < count, body.count - 12 <= Self.payloadSize else { return nil }
+            return .data(frame: integer(at: 0, as: UInt64.self), index: index, count: count, payload: Data(body.dropFirst(12)))
         case 2:
-            let bytes = Data(body)
-            guard let listed = bytes.first, Int(listed) <= Self.maximumNacks, bytes.count == 1 + Int(listed) * 12 else { return nil }
+            guard let listed = body.first, Int(listed) <= Self.maximumNacks, body.count == 1 + Int(listed) * 12 else { return nil }
             var missing: [Missing] = []
+            missing.reserveCapacity(Int(listed))
             for item in 0..<Int(listed) {
                 let offset = 1 + item * 12
-                let first = Int(bytes.integer(at: offset + 8, as: UInt16.self)), last = Int(bytes.integer(at: offset + 10, as: UInt16.self))
-                let frame = bytes.integer(at: offset, as: UInt64.self)
+                let first = Int(integer(at: offset + 8, as: UInt16.self)), last = Int(integer(at: offset + 10, as: UInt16.self))
+                let frame = integer(at: offset, as: UInt64.self)
                 if first == 0xFFFF, last == 0xFFFF { missing.append(Missing(frame: frame, range: nil)) }
                 else if first <= last, last < Self.maximumPieces { missing.append(Missing(frame: frame, range: first...last)) }
                 else { return nil }
             }
-            self = .nack(missing)
-        case 3: guard let id = session() else { return nil }; self = .hello(id)
-        case 4: guard let id = session() else { return nil }; self = .ready(id)
+            return .nack(missing)
+        case 3: guard let id = session() else { return nil }; return .hello(id)
+        case 4: guard let id = session() else { return nil }; return .ready(id)
         case 5:
             guard body.count > 15 else { return nil }
-            let bytes = Data(body)
-            let group = Int(bytes.integer(at: 8, as: UInt16.self)), count = Int(bytes.integer(at: 10, as: UInt16.self))
-            let groupSize = Int(bytes[bytes.startIndex + 12]), lastLength = Int(bytes.integer(at: 13, as: UInt16.self))
+            let group = Int(integer(at: 8, as: UInt16.self)), count = Int(integer(at: 10, as: UInt16.self))
+            let groupSize = Int(body[12]), lastLength = Int(integer(at: 13, as: UInt16.self))
             guard count >= 1, count <= Self.maximumPieces, groupSize >= 1, groupSize <= Self.largestParityGroup, group * groupSize < count,
-                  lastLength >= 1, lastLength <= Self.payloadSize, bytes.count - 15 <= Self.payloadSize else { return nil }
-            self = .parity(frame: bytes.integer(at: 0, as: UInt64.self), group: group, count: count, groupSize: groupSize,
-                           lastLength: lastLength, payload: bytes.subdata(in: 15..<bytes.count))
+                  lastLength >= 1, lastLength <= Self.payloadSize, body.count - 15 <= Self.payloadSize else { return nil }
+            return .parity(frame: integer(at: 0, as: UInt64.self), group: group, count: count, groupSize: groupSize,
+                           lastLength: lastLength, payload: Data(body.dropFirst(15)))
         default: return nil
         }
     }
