@@ -1,5 +1,4 @@
 import AVFoundation
-import Accelerate
 import CoreAudio
 
 /// Reads everything the Mac is playing through a Core Audio process tap (macOS 14.2+).
@@ -289,7 +288,7 @@ final class AudioCaptureWorker: @unchecked Sendable {
             let channel = channel, state = state
             tap.setHandler { [weak self] buffer in
                 // The tap's queue. Level check first: proof that capture really works.
-                if !state.heard, Self.peak(buffer) > 0.001 {
+                if !state.heard, AudioCaptureLevel.isAudible(buffer) {
                     state.heard = true
                     DispatchQueue.main.async { MainActor.assumeIsolated { self?.onHeard?() } }
                 }
@@ -313,13 +312,6 @@ final class AudioCaptureWorker: @unchecked Sendable {
     }
     /// For the once-a-second log line: nil while nothing is being captured.
     func statisticsText() -> String? { state.drain() }
-    static func peak(_ buffer: AVAudioPCMBuffer) -> Float {
-        guard buffer.format.commonFormat == .pcmFormatFloat32, let data = buffer.floatChannelData, buffer.frameLength > 0 else { return 0 }
-        var value: Float = 0
-        let samples = Int(buffer.frameLength) * (buffer.format.isInterleaved ? Int(buffer.format.channelCount) : 1)
-        vDSP_maxmgv(data[0], 1, &value, vDSP_Length(samples))
-        return value
-    }
 }
 
 /// `sequence` and `heard` are touched only on the tap's queue; the counts are read from the main thread too.

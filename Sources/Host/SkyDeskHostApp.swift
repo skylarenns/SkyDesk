@@ -121,7 +121,7 @@ final class HostAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate {
                 report += "audio format=\(format.sampleRate) Hz, \(format.channelCount) ch, interleaved=\(format.isInterleaved), float=\(format.commonFormat == .pcmFormatFloat32)\n"
                 tap.setHandler { buffer in
                     counts.buffers += 1; counts.frames += Int(buffer.frameLength)
-                    counts.peak = max(counts.peak, AudioCaptureWorker.peak(buffer))
+                    counts.peak = max(counts.peak, AudioCaptureLevel.peak(buffer))
                     if let packets = try? encoder.encode(buffer) { counts.packets += packets.count; counts.bytes += packets.reduce(0) { $0 + $1.count } }
                     else { counts.failures += 1 }
                 }
