@@ -54,6 +54,74 @@ private final class LossyRelay {
 }
 
 final class DatagramTransportTests: XCTestCase {
+    #if DEBUG
+    func testRecoveryTimerParksAndRearmsAcrossReconnects() throws {
+        let credential = PairingCredential.password(try PairingKey())
+        let session = UUID()
+        let host = DispatchQueue(label: "test.timer.host")
+        let pad = DispatchQueue(label: "test.timer.pad")
+        let parameters = DeskNetwork.datagramParameters(credentials: [credential])
+        parameters.requiredLocalEndpoint = .hostPort(host: "127.0.0.1", port: .any)
+        let listener = try NWListener(using: parameters)
+        let listening = expectation(description: "listening")
+        listener.stateUpdateHandler = { if case .ready = $0 { listening.fulfill() } }
+        var senders = [VideoDatagramSender]()
+        listener.newConnectionHandler = { connection in
+            let sender = VideoDatagramSender(connection: connection, queue: host)
+            sender.onHello = { $0 == session }
+            senders.append(sender)
+            sender.start()
+        }
+        let receiver = VideoDatagramReceiver(queue: pad)
+        defer {
+            pad.sync { receiver.detach() }
+            host.sync { listener.cancel(); senders.forEach { $0.close() } }
+        }
+        listener.start(queue: host)
+        wait(for: [listening], timeout: 5)
+        let port = try XCTUnwrap(listener.port)
+        func eventually(_ condition: () -> Bool) -> Bool {
+            let deadline = DispatchTime.now() + .seconds(2)
+            while !pad.sync(execute: condition) {
+                if DispatchTime.now() >= deadline { return false }
+                Thread.sleep(forTimeInterval: 0.005)
+            }
+            return true
+        }
+        pad.sync { receiver.insertReliable(frame: 1, bytes: Data()) }
+        for frame in stride(from: UInt64(2), through: 6, by: 2) {
+            let ready = expectation(description: "ready")
+            let before = pad.sync { () -> Int in
+                receiver.onReady = { ready.fulfill() }
+                receiver.attach(NWConnection(host: "127.0.0.1", port: port,
+                    using: DeskNetwork.datagramParameters(credentials: [credential])), session: session)
+                return receiver.recoveryTicks
+            }
+            wait(for: [ready], timeout: 5)
+            if frame == 2 {
+                Thread.sleep(forTimeInterval: 0.05)
+                pad.sync {
+                    XCTAssertEqual(receiver.recoveryTicks, before)
+                    receiver.insertReliable(frame: frame + 1, bytes: Data())
+                }
+            }
+            // Later connections inherit the gap left at detach.
+            XCTAssertTrue(eventually { receiver.recoveryTicks > before })
+            pad.sync { receiver.insertReliable(frame: frame, bytes: Data()) }
+            XCTAssertTrue(eventually { !receiver.recoveryArmed })
+            let parked = pad.sync { receiver.recoveryTicks }
+            Thread.sleep(forTimeInterval: 0.05)
+            pad.sync {
+                XCTAssertEqual(receiver.recoveryTicks, parked)
+                receiver.insertReliable(frame: frame + 3, bytes: Data())
+                XCTAssertTrue(receiver.recoveryArmed)
+                receiver.detach()
+                XCTAssertFalse(receiver.recoveryArmed)
+            }
+        }
+    }
+    #endif
+
     private func frameBytes(_ frame: UInt64) -> Data {
         // 3 to 43 kB, recognisable content.
         Data((0..<(3_000 + Int(frame % 41) * 1_000)).map { UInt8(truncatingIfNeeded: Int(frame) &+ $0) })

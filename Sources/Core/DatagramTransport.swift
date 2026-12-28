@@ -186,6 +186,11 @@ public final class VideoDatagramReceiver {
     private var buffer = DatagramReceiveBuffer()
     private var connection: NWConnection?
     private var timer: DispatchSourceTimer?
+    private(set) var recoveryArmed = false
+    private var emptyTicks = 0
+    #if DEBUG
+    private(set) var recoveryTicks = 0
+    #endif
     private var session: UUID?
     private var hellos = 0
     private var ready = false
@@ -232,6 +237,7 @@ public final class VideoDatagramReceiver {
     /// Closes the UDP flow; frames keep being ordered for TCP. Call on `queue`.
     public func detach() {
         timer?.cancel(); timer = nil
+        recoveryArmed = false; emptyTicks = 0; orphanedSince = nil
         connection?.stateUpdateHandler = nil; connection?.cancel(); connection = nil
         ready = false
     }
@@ -265,15 +271,28 @@ public final class VideoDatagramReceiver {
                 default: break
                 }
             }
+            // onReady/onFrame may detach or replace this flow synchronously.
+            guard self.connection === connection else { return }
             if let error { self.stop(error.localizedDescription) } else { self.receive(connection) }
         }
     }
-    /// Every 2 ms: is anything overdue? Costs nothing while every frame is complete.
+    /// Keep one source per connection. Bridge normal 120 Hz inter-frame gaps without rescheduling every frame.
     private func startAsking(_ connection: NWConnection) {
         let timer = DispatchSource.makeTimerSource(queue: queue)
-        timer.schedule(deadline: .now() + .milliseconds(2), repeating: .milliseconds(2), leeway: .microseconds(500))
         timer.setEventHandler { [weak self, weak connection] in
-            guard let self, let connection, self.connection === connection, self.buffer.waiting > 0 else { self?.orphanedSince = nil; return }
+            guard let self, let connection, self.connection === connection else { return }
+            #if DEBUG
+            self.recoveryTicks &+= 1
+            #endif
+            guard self.buffer.waiting > 0 else {
+                self.orphanedSince = nil
+                self.emptyTicks += 1
+                guard self.emptyTicks >= 8 else { return }
+                self.timer?.schedule(deadline: .distantFuture)
+                self.recoveryArmed = false
+                return
+            }
+            self.emptyTicks = 0
             // Video is arriving here but the stream never started on TCP: nothing can be shown. Say so quickly, so
             // the Mac sends everything over TCP, instead of waiting for it to notice the silence.
             if self.buffer.waitingForStart {
@@ -287,6 +306,17 @@ public final class VideoDatagramReceiver {
             if !missing.isEmpty { connection.send(content: DatagramPacket.nack(missing).encoded(), completion: .contentProcessed { _ in }) }
         }
         self.timer = timer; timer.resume()
+        armIfNeeded() // Pieces may precede ready, or survive a reconnect.
     }
-    private func deliver(_ frames: [(frame: UInt64, bytes: Data)]) { for item in frames { onFrame?(item.frame, item.bytes) } }
+    private func armIfNeeded() {
+        // A whole burst can arrive and drain between two timer callbacks.
+        if emptyTicks != 0 { emptyTicks = 0 }
+        guard !recoveryArmed, let timer, buffer.waiting > 0 else { return }
+        recoveryArmed = true
+        timer.schedule(deadline: .now() + .milliseconds(2), repeating: .milliseconds(2), leeway: .microseconds(500))
+    }
+    private func deliver(_ frames: [(frame: UInt64, bytes: Data)]) {
+        armIfNeeded()
+        for item in frames { onFrame?(item.frame, item.bytes) }
+    }
 }
