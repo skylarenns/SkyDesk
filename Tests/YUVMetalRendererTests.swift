@@ -4,6 +4,17 @@ import Metal
 @testable import SkyDeskCore
 
 final class YUVMetalRendererTests: XCTestCase {
+    func testRepeatedPreparationSharesOnlyMatchingPipeline() throws {
+        guard let device = MTLCreateSystemDefaultDevice() else { throw XCTSkip("No Metal device.") }
+        YUVMetalRenderer.prepare()
+        YUVMetalRenderer.prepare()
+        let first = try YUVMetalRenderer(device: device)
+        let second = try YUVMetalRenderer(device: device)
+        let other = try YUVMetalRenderer(device: device, pixelFormat: .rgba8Unorm)
+        XCTAssertTrue(first.pipeline === second.pipeline)
+        XCTAssertFalse(first.pipeline === other.pipeline)
+    }
+
     /// 64 × 32 video-range BT.709 frame: left half white, right half pure red, top-left 8 × 8 block black.
     private func frame() throws -> CVPixelBuffer {
         var buffer: CVPixelBuffer?

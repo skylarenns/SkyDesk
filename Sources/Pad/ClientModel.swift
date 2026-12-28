@@ -632,6 +632,7 @@ final class ClientModel: ObservableObject {
 
     /// A USB cable between the iPad and the Mac is a sub-millisecond link, so it is tried before Wi-Fi when enabled.
     private func open(_ target: ConnectTarget, cableFirst: Bool, passwordOnly: Bool = false, retryHost: UUID? = nil) {
+        YUVMetalRenderer.prepare()
         // This iPad's own key when it has one; the password key otherwise, or when the Mac refused the own key.
         let credential = (passwordOnly ? nil : target.device) ?? .password(target.key)
         let usingDeviceKey = credential.identity != PairingPassword.pskIdentity
