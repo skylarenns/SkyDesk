@@ -47,3 +47,48 @@ final class FileTransferTrackingTests: XCTestCase {
         queue.sync { XCTAssertEqual(engine.trackingEntryCount, 0) }
     }
 }
+
+extension FileTransferTrackingTests {
+    func testMissingBatchDrainsInOrderAndResumesAtSentinel() throws {
+        let directory = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let file = directory.appendingPathComponent("source")
+        try Data().write(to: file)
+        let queue = DispatchQueue(label: "transfer.batch")
+        let engine = FileTransferEngine(directory: directory, queue: queue)
+        defer { engine.close(reason: "done"); queue.sync {} }
+        var offers = [FileEvent]()
+        var failures = [String]()
+        var saved = [String]()
+        engine.sendMessage = { message in
+            if case .file(let event) = message, event.kind == .offer { offers.append(event) }
+        }
+        engine.onProgress = { progress in
+            switch progress.state {
+            case .failed: failures.append(progress.name)
+            case .saved: saved.append(progress.name)
+            case .active: break
+            }
+        }
+        let names = (0..<10_000).map { "missing-\($0)" }
+        engine.send(fileAt: file, name: "first")
+        for name in names { engine.send(fileAt: directory.appendingPathComponent(name, isDirectory: false)) }
+        engine.send(fileAt: file, name: "sentinel")
+        engine.send(fileAt: file, name: "last")
+        for (index, name) in ["first", "sentinel", "last"].enumerated() {
+            let offer = try queue.sync {
+                XCTAssertEqual(offers.count, index + 1)
+                XCTAssertEqual(failures, index == 0 ? [] : names)
+                return try XCTUnwrap(offers.last)
+            }
+            XCTAssertEqual(offer.name, name)
+            engine.handle(try .control(.file(FileEvent(kind: .saved, id: offer.id))))
+        }
+        queue.sync {
+            XCTAssertEqual(saved, ["first", "sentinel", "last"])
+            XCTAssertEqual(failures, names)
+            XCTAssertEqual(offers.count, 3)
+        }
+    }
+}
