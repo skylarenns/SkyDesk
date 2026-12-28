@@ -1278,8 +1278,11 @@ final class ClientModel: ObservableObject {
         let player = AudioPlayer()
         player.onPlaying = { [weak channel] in channel?.send(.audioPlaying($0)) }
         player.onFailure = { [weak self, weak channel] reason in
-            channel?.close()
-            DispatchQueue.main.async { self?.notice = reason }
+            DispatchQueue.main.async {
+                guard let self, let channel, self.audioChannel === channel else { return }
+                self.notice = reason
+                channel.close()
+            }
         }
         channel.onReady = { [weak channel] in channel?.send(.hello(Hello(session: session, role: .audio))) }
         channel.onPacket = { [weak channel] packet in
@@ -1315,8 +1318,10 @@ final class ClientModel: ObservableObject {
                                     maxPendingBytes: 64 * 1_024)
         let capture = MicCapture(channel: channel)
         capture.onFailure = { [weak self, weak channel] reason in
-            channel?.close()
-            DispatchQueue.main.async { self?.notice = reason; self?.sendMicrophone = false }
+            DispatchQueue.main.async {
+                guard let self, let channel, self.micChannel === channel else { return }
+                self.notice = reason; self.sendMicrophone = false
+            }
         }
         let session = target.session
         channel.onReady = { [weak channel] in

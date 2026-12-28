@@ -10,24 +10,34 @@ enum PadAudioSession {
         let session = AVAudioSession.sharedInstance()
         lock.lock(); defer { lock.unlock() }
         return "category=\(session.category.rawValue.replacingOccurrences(of: "AVAudioSessionCategory", with: "")) "
-            + "playing=\(playing) recording=\(recording) on=\(activations)/off=\(deactivations) "
+            + "playing=\(owners.playing) recording=\(owners.recording) on=\(activations)/off=\(deactivations) "
             + "others=\(session.isOtherAudioPlaying) route=\(session.currentRoute.outputs.first?.portType.rawValue ?? "-")"
     }
-    private static var playing = false, recording = false
-    static func set(playing: Bool? = nil, recording: Bool? = nil) throws {
+    private static var owners = AudioSessionOwners()
+
+    static func acquire(_ owner: AudioSessionOwner) throws {
         lock.lock(); defer { lock.unlock() }
-        if let playing { self.playing = playing }
-        if let recording { self.recording = recording }
+        try owners.acquire(owner)
+        // Callers release on startup failure, including a partially applied category change.
+        try apply()
+    }
+
+    static func release(_ owner: AudioSessionOwner) {
+        lock.lock(); defer { lock.unlock() }
+        if owners.release(owner) { try? apply() }
+    }
+
+    private static func apply() throws {
         let session = AVAudioSession.sharedInstance()
-        guard self.playing || self.recording else {
+        guard owners.playing || owners.recording else {
             deactivations += 1
             try? session.setActive(false, options: [.notifyOthersOnDeactivation]); return
         }
         // Mixes with whatever the iPad itself is playing instead of stopping it. With the microphone on, sound
         // still goes to the speaker or to Bluetooth headphones in full quality; the headphones' own microphone is
         // deliberately not used, because switching them to their headset mode makes everything sound like a phone call.
-        let category: AVAudioSession.Category = self.recording ? .playAndRecord : .playback
-        let options: AVAudioSession.CategoryOptions = self.recording ? [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP] : [.mixWithOthers]
+        let category: AVAudioSession.Category = owners.recording ? .playAndRecord : .playback
+        let options: AVAudioSession.CategoryOptions = owners.recording ? [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP] : [.mixWithOthers]
         if session.category != category || session.categoryOptions != options {
             try session.setCategory(category, mode: .default, options: options)
         }
@@ -41,6 +51,7 @@ enum PadAudioSession {
 /// every 10 ms, on its own connection. The format goes first, and again whenever the microphone changes.
 final class MicCapture {
     private let queue = DispatchQueue(label: "skydesk.mic.capture", qos: .userInteractive)
+    private let owner = AudioSessionOwner(.microphone)
     private let channel: SecureChannel
     private var engine: AVAudioEngine?
     private var encoder: OpusEncoder?
@@ -53,9 +64,15 @@ final class MicCapture {
     init(channel: SecureChannel) { self.channel = channel }
 
     func start() {
+        queue.async { [self] in
+            guard !owner.stopped else { return }
+            requestPermission()
+        }
+    }
+    private func requestPermission() {
         AVAudioApplication.requestRecordPermission { [weak self] granted in
             self?.queue.async { [weak self] in
-                guard let self else { return }
+                guard let self, !self.owner.stopped else { return }
                 guard granted else {
                     self.onFailure?("SkyDesk isn't allowed to use the microphone. Allow it in Settings › Privacy & Security › Microphone.")
                     return
@@ -68,10 +85,11 @@ final class MicCapture {
     }
     func stop() {
         queue.async { [self] in
+            owner.stop()
             wanted = false
             if let observer { NotificationCenter.default.removeObserver(observer) }; observer = nil
             end()
-            try? PadAudioSession.set(recording: false)
+            PadAudioSession.release(owner)
         }
     }
     /// The app left the screen: iPadOS stops the microphone anyway; say so by stopping cleanly.
@@ -95,7 +113,7 @@ final class MicCapture {
     private func begin() {
         guard wanted, !suspended, engine == nil else { return }
         do {
-            try PadAudioSession.set(recording: true)
+            try PadAudioSession.acquire(owner)
             let engine = AVAudioEngine()
             let input = engine.inputNode
             let format = input.outputFormat(forBus: 0)
@@ -121,7 +139,7 @@ final class MicCapture {
             channel.send(.audioFormat(encoder.info))
         } catch {
             end(); wanted = false
-            try? PadAudioSession.set(recording: false)
+            PadAudioSession.release(owner)
             onFailure?("The microphone couldn't be started: \(error.localizedDescription)")
         }
     }
