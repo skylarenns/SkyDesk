@@ -5,7 +5,7 @@ import AppKit
 final class CursorMonitor {
     var onCursor: ((RemoteCursor) -> Void)?
     private var timer: Timer?
-    private var last: Data?
+    private var last: RemoteCursor?
     // Keep only the last successful full-resolution render. Cursor images can mutate in place.
     private var cached: (bitmap: NSBitmapImageRep, png: Data)?
     private let desktop: CGSize
@@ -27,11 +27,12 @@ final class CursorMonitor {
         for scale in [4.0, 3.0, 2.0] {
             if let data = render(cursor, size: size, scale: scale), data.count <= 38_000 { png = data; break }
         }
-        guard let png, png != last else { return }
-        last = png
+        guard let png else { return }
         let value = RemoteCursor(png: png, width: size.width / desktop.width, height: size.height / desktop.height,
                                  hotX: cursor.hotSpot.x / size.width, hotY: cursor.hotSpot.y / size.height)
-        if value.isValid { onCursor?(value) }
+        guard value.isValid, value != last else { return }
+        last = value
+        onCursor?(value)
     }
     private func render(_ cursor: NSCursor, size: CGSize, scale: Double) -> Data? {
         guard let bitmap = NSBitmapImageRep(bitmapDataPlanes: nil, pixelsWide: Int(size.width * scale), pixelsHigh: Int(size.height * scale),
