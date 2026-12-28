@@ -7,7 +7,7 @@ import Metal
 /// Metal target: one textured quad, no intermediate images.
 /// The previous Core Image path cost roughly 20 ms per frame on the iPad's main thread, which capped the stream near 50 FPS.
 public final class YUVMetalRenderer {
-    private let pipeline: MTLRenderPipelineState
+    let pipeline: MTLRenderPipelineState
     private let sampler: MTLSamplerState
     private var cache: CVMetalTextureCache?
 
@@ -41,13 +41,33 @@ public final class YUVMetalRenderer {
     }
     """
 
-    public init(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) throws {
+    // Swift initializes each static once. An immediate connection joins the same build.
+    // A cancelled connection leaves only the immutable pipeline for the next view.
+    private static let defaultDevice = MTLCreateSystemDefaultDevice()
+    private static let defaultPipeline = defaultDevice.flatMap {
+        try? makePipeline(device: $0, pixelFormat: .bgra8Unorm)
+    }
+    private static let preparation: Void = {
+        DispatchQueue.global(qos: .userInitiated).async { _ = defaultPipeline }
+    }()
+
+    static func prepare() { _ = preparation }
+
+    private static func makePipeline(device: MTLDevice, pixelFormat: MTLPixelFormat) throws -> MTLRenderPipelineState {
         let library = try device.makeLibrary(source: Self.source, options: nil)
         let descriptor = MTLRenderPipelineDescriptor()
         descriptor.vertexFunction = library.makeFunction(name: "skydesk_vertex")
         descriptor.fragmentFunction = library.makeFunction(name: "skydesk_fragment")
         descriptor.colorAttachments[0].pixelFormat = pixelFormat
-        pipeline = try device.makeRenderPipelineState(descriptor: descriptor)
+        return try device.makeRenderPipelineState(descriptor: descriptor)
+    }
+
+    public init(device: MTLDevice, pixelFormat: MTLPixelFormat = .bgra8Unorm) throws {
+        if pixelFormat == .bgra8Unorm, device === Self.defaultDevice, let prepared = Self.defaultPipeline {
+            pipeline = prepared
+        } else {
+            pipeline = try Self.makePipeline(device: device, pixelFormat: pixelFormat)
+        }
         let sampling = MTLSamplerDescriptor()
         sampling.minFilter = .linear; sampling.magFilter = .linear
         sampling.sAddressMode = .clampToEdge; sampling.tAddressMode = .clampToEdge
