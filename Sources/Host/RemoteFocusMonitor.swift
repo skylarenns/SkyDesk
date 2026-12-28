@@ -5,31 +5,70 @@ import ApplicationServices
 final class RemoteFocusMonitor {
     private let queue = DispatchQueue(label: "skydesk.text-focus", qos: .userInitiated)
     private var bounds: CGRect
+    // Input arrives while the serial queue may be blocked in Accessibility.
+    // Never hold this lock across a read. Serialize delivery with stop().
+    private let lock = NSRecursiveLock()
+    private var generation = 0
     private var timer: DispatchSourceTimer?
+    private var pending: DispatchTime?
     private var previous: RemoteTextFocus?
     var onFocus: ((RemoteTextFocus) -> Void)?
 
     init(bounds: CGRect) { self.bounds = bounds }
     func start() {
+        lock.lock(); defer { lock.unlock() }
+        stop()
+        let run = generation
         let timer = DispatchSource.makeTimerSource(queue: queue)
         timer.schedule(deadline: .now(), repeating: .milliseconds(200))
-        timer.setEventHandler { [weak self] in self?.refresh(force: false) }
+        timer.setEventHandler { [weak self] in self?.refresh(run, force: false) }
         self.timer = timer; timer.resume()
     }
     func updateBounds(_ bounds: CGRect) {
+        lock.lock(); defer { lock.unlock() }
+        let run = generation
         queue.async { [weak self] in
             guard let self, self.bounds != bounds else { return }
-            self.bounds = bounds; self.previous = nil; self.refresh(force: true)
+            self.refresh(run, force: true, newBounds: bounds)
         }
     }
     func checkAfterClick() {
-        queue.asyncAfter(deadline: .now() + .milliseconds(60)) { [weak self] in self?.refresh(force: true) }
+        lock.lock(); defer { lock.unlock() }
+        guard timer != nil else { return }
+        let deadline = DispatchTime.now() + .milliseconds(60)
+        if pending == nil { scheduleCheck(generation, at: deadline) }
+        pending = deadline
     }
-    func stop() { timer?.cancel(); timer = nil }
+    private func scheduleCheck(_ run: Int, at deadline: DispatchTime) {
+        queue.asyncAfter(deadline: deadline) { [weak self] in
+            self?.refresh(run, force: true)
+        }
+    }
+    func stop() {
+        lock.lock(); defer { lock.unlock() }
+        generation += 1
+        timer?.cancel(); timer = nil
+        pending = nil; previous = nil
+    }
     deinit { timer?.cancel() }
 
-    private func refresh(force: Bool) {
+    private func refresh(_ run: Int, force: Bool, newBounds: CGRect? = nil) {
+        lock.lock()
+        guard generation == run, timer != nil else { lock.unlock(); return }
+        if let newBounds {
+            bounds = newBounds
+        } else if let pending {
+            // Keep the first deadline, then cover any input still settling.
+            // A delayed read already covers all deadlines that have passed.
+            guard force else { lock.unlock(); return }
+            if pending > .now() { scheduleCheck(run, at: pending) }
+            else { self.pending = nil }
+        }
+        lock.unlock()
+
         let focus = readFocus()
+        lock.lock(); defer { lock.unlock() }
+        guard generation == run else { return }
         if force || focus != previous { previous = focus; onFocus?(focus) }
     }
     private func readFocus() -> RemoteTextFocus {
