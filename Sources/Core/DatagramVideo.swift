@@ -103,7 +103,9 @@ public enum DatagramPacket: Equatable {
 public struct DatagramSendBuffer {
     public struct Piece: Equatable { public let frame: UInt64; public let index: Int }
     private struct Entry {
+        // Payload slices share the encoded frame retained for TCP fallback until ACK or reset.
         let pieces: [Data]
+        let bytes: Data
         /// Pieces per parity packet for this frame; nil = none.
         let parityGroup: Int?
         let sentAt: Double
@@ -164,11 +166,11 @@ public struct DatagramSendBuffer {
         var offset = bytes.startIndex
         while offset < bytes.endIndex {
             let end = min(bytes.endIndex, offset + DatagramPacket.payloadSize)
-            pieces.append(bytes.subdata(in: offset..<end)); offset = end
+            pieces.append(bytes[offset..<end]); offset = end
         }
         guard pieces.count <= DatagramPacket.maximumPieces else { return false }
         let group = parityGroup.map { max(1, min(DatagramPacket.largestParityGroup, $0)) }
-        frames[frame] = Entry(pieces: pieces, parityGroup: group, sentAt: now, lastSent: Array(repeating: -1, count: pieces.count), lastProbe: now)
+        frames[frame] = Entry(pieces: pieces, bytes: bytes, parityGroup: group, sentAt: now, lastSent: Array(repeating: -1, count: pieces.count), lastProbe: now)
         bytesHeld += bytes.count
         if let group {
             // Each group's pieces, then its parity: an index past the last piece stands for "parity of group n".
@@ -182,7 +184,7 @@ public struct DatagramSendBuffer {
     /// The iPad decoded the frame: nothing of it is needed any more.
     public mutating func acknowledge(_ frame: UInt64, now: Double? = nil) {
         guard let entry = frames.removeValue(forKey: frame) else { return }
-        bytesHeld -= entry.pieces.reduce(0) { $0 + $1.count }
+        bytesHeld -= entry.bytes.count
         // Frames that needed no repair say how long an acknowledgement normally takes. (A probe does not delay a
         // frame, so probed frames count: otherwise a slow link, where every early frame is probed, would never be learned.)
         if let now, !entry.repaired, now >= entry.sentAt, now - entry.sentAt < 2 {
@@ -265,7 +267,7 @@ public struct DatagramSendBuffer {
     private mutating func compact() { if queuedHead > 0 { queued.removeAll(keepingCapacity: true); queuedHead = 0 } }
     /// Everything not yet acknowledged, whole and in order (to resend over TCP when UDP stops working).
     public func unacknowledged() -> [(frame: UInt64, bytes: Data)] {
-        frames.keys.sorted().map { key in (key, frames[key]!.pieces.reduce(into: Data()) { $0.append($1) }) }
+        frames.keys.sorted().map { key in (key, frames[key]!.bytes) }
     }
     public mutating func removeAll() { frames.removeAll(); urgent.removeAll(); probing.removeAll(); queued.removeAll(); queuedHead = 0; bytesHeld = 0 }
 }
