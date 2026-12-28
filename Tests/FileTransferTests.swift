@@ -30,6 +30,33 @@ final class FileTransferTests: XCTestCase {
         XCTAssertEqual(try FileNames.uniqueURL(for: "photo.jpg", in: root).lastPathComponent, "photo 3.jpg")
         XCTAssertEqual(try FileNames.uniqueURL(for: "notes", in: root).lastPathComponent, "notes")
     }
+    func testDuplicateNamesRespectLinksDirectoriesAndFirstGap() throws {
+        let manager = FileManager.default
+        let original = root.appendingPathComponent("notes")
+        try Data([42]).write(to: original)
+        try manager.createSymbolicLink(at: root.appendingPathComponent("notes 2"), withDestinationURL: original)
+        try manager.createDirectory(at: root.appendingPathComponent("notes 3"), withIntermediateDirectories: false)
+        try Data().write(to: root.appendingPathComponent("notes 5"))
+        XCTAssertEqual(try FileNames.uniqueURL(for: "../notes", in: root).lastPathComponent, "notes 4")
+        XCTAssertEqual(try Data(contentsOf: original), Data([42]))
+    }
+
+    func testDuplicateNamesFollowVolumeCaseAndUnicodeRules() throws {
+        try Data().write(to: root.appendingPathComponent("Café.tar.gz"))
+        try Data().write(to: root.appendingPathComponent("CAFE\u{301}.tar 2.gz"))
+        let taken = FileManager.default.fileExists(atPath: root.appendingPathComponent("Café.tar 2.gz").path)
+        XCTAssertEqual(try FileNames.uniqueURL(for: "Café.tar.gz", in: root).lastPathComponent,
+                       taken ? "Café.tar 3.gz" : "Café.tar 2.gz")
+    }
+
+    func testCustomManagerDecidesEveryCollision() throws {
+        final class Manager: FileManager, @unchecked Sendable {
+            override func fileExists(atPath path: String) -> Bool { path.hasSuffix("/notes") }
+        }
+        try Data().write(to: root.appendingPathComponent("notes 2"))
+        XCTAssertEqual(try FileNames.uniqueURL(for: "notes", in: root, fileManager: Manager()).lastPathComponent, "notes 2")
+    }
+
     func testChunkRoundTripAndPacketLimit() throws {
         let chunk = FileChunk(id: UUID(), offset: 123_456_789, data: Data((0..<FileSender.chunkSize).map { UInt8($0 & 255) }))
         let packet = chunk.packet()
