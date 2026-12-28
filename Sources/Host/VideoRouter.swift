@@ -8,8 +8,10 @@ final class VideoRouter: @unchecked Sendable {
     private let lock = NSLock()
     private var tcp: SecureChannel?
     private var udp: VideoDatagramSender?
+    // A queued send may report another unsent frame after the first stop.
+    private weak var fallbackOwner: VideoDatagramSender?
     private var session: UUID?
-    private var bitrateTarget = 25_000_000
+    private var bitrateTarget: Int
     private var resent: Double?
     private var parity = false
     private var gaveUp = false
@@ -17,12 +19,22 @@ final class VideoRouter: @unchecked Sendable {
     /// Called (on any thread) when the path changes: true = UDP, with the reason when it went back to TCP.
     var onPathChange: ((Bool, String?) -> Void)?
 
-    /// A session starts. `session` nil means UDP was not agreed and every frame goes over TCP.
-    func begin(session: UUID?, tcp: SecureChannel, bitrate: Int) {
-        lock.withLock { self.session = session; self.tcp = tcp; bitrateTarget = bitrate; resent = nil; gaveUp = false; policy = VideoPathPolicy() }
+    /// One router per stream. Callbacks retain their original route, which cannot be reopened after end().
+    init(session: UUID? = nil, tcp: SecureChannel? = nil, bitrate: Int = 25_000_000) {
+        self.session = session
+        self.tcp = tcp
+        bitrateTarget = bitrate
     }
     func end() {
-        let old: VideoDatagramSender? = lock.withLock { let value = udp; udp = nil; tcp = nil; session = nil; resent = nil; return value }
+        let old: VideoDatagramSender? = lock.withLock {
+            let value = udp
+            udp = nil
+            fallbackOwner = nil
+            tcp = nil
+            session = nil
+            resent = nil
+            return value
+        }
         old?.close()
     }
     var bitrate: Int {
@@ -40,13 +52,16 @@ final class VideoRouter: @unchecked Sendable {
     func activate(_ sender: VideoDatagramSender) {
         let taken: Bool = lock.withLock {
             guard udp == nil, session != nil, !gaveUp else { return false }
-            udp = sender; return true
+            udp = sender
+            fallbackOwner = sender
+            return true
         }
         if taken { onPathChange?(true, nil) } else { sender.close() }
     }
     /// A sender stopped. If it was the one in use, everything it had not got acknowledged goes over TCP.
     func stopped(_ sender: VideoDatagramSender, reason: String?, unsent: [(frame: UInt64, bytes: Data)]) {
         let (channel, wasActive): (SecureChannel?, Bool) = lock.withLock {
+            guard fallbackOwner === sender else { return (nil, false) }
             let active = udp === sender
             if active { udp = nil; resent = nil; gaveUp = true }
             return (tcp, active)
