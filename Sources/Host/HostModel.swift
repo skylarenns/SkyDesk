@@ -132,7 +132,7 @@ final class HostModel: ObservableObject {
     private var audioChannel: SecureChannel?
     private var audio: HostAudio?
     // MARK: Video over UDP (build 38)
-    private let router = VideoRouter()
+    private var router = VideoRouter()
     private var datagramListener: NWListener?
     private let datagramQueue = DispatchQueue(label: "skydesk.host.datagram", qos: .userInteractive)
     /// UDP flows that have connected; one of them becomes the session's video path when it says hello.
@@ -920,11 +920,12 @@ final class HostModel: ObservableObject {
                 }
                 // UDP only for the session that agreed to it; the router starts every session on TCP.
                 let datagrams = (pipeline.info.features ?? 0) & StreamFeature.datagramVideo != 0 && datagramListener != nil
+                self.router.end()
+                let router = VideoRouter(session: datagrams ? sessionID : nil, tcp: video, bitrate: pipeline.info.bitrate)
+                self.router = router
                 router.onPathChange = { usingUDP, reason in
                     MetricsLog.shared.append(usingUDP ? "host  video now over UDP" : "host  video back on TCP" + (reason.map { ": \($0)" } ?? ""))
                 }
-                router.begin(session: datagrams ? sessionID : nil, tcp: video, bitrate: pipeline.info.bitrate)
-                let router = router
                 fastPath.bind(frameAcknowledged: { router.acknowledge($0) })
                 pipeline.onFrame = { frame in router.send(frame) }
                 pipeline.onFailure = { [weak self] reason in
