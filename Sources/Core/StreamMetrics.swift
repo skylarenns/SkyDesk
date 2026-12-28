@@ -244,21 +244,39 @@ public final class MetricsLog {
     public func append(_ line: String) {
         let stamp = Date()
         queue.async { [self] in
-            if handle == nil {
-                try? FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
-                // Start over above 4 MB so the log cannot grow without bound.
-                if let size = try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? Int, size > 4_000_000 {
-                    // The previous log is kept once (build 41): evidence from the last few hours used to vanish here.
+            let record = Data("\(formatter.string(from: stamp)) \(line)\n".utf8)
+            guard record.count <= Self.limit else { return }
+            do {
+                if handle == nil { try openLog() }
+                if bytes > Self.limit - record.count {
                     let previous = url.deletingPathExtension().appendingPathExtension("previous.log")
-                    try? FileManager.default.removeItem(at: previous)
-                    try? FileManager.default.moveItem(at: url, to: previous)
+                    // Same-directory rename replaces the backup atomically. On failure keep both
+                    // files intact, skip this sample and retry rotation on the next append.
+                    guard rename(url.path, previous.path) == 0 else { return }
+                    handle = nil
+                    try openLog()
                 }
-                if !FileManager.default.fileExists(atPath: url.path) { FileManager.default.createFile(atPath: url.path, contents: nil) }
-                handle = try? FileHandle(forWritingTo: url); _ = try? handle?.seekToEnd()
+                try handle?.write(contentsOf: record)
+                bytes += record.count
+            } catch {
+                // A partial write invalidates the cached size. Reopen and measure next time.
+                handle = nil
             }
-            try? handle?.write(contentsOf: Data("\(formatter.string(from: stamp)) \(line)\n".utf8))
         }
     }
+
+    private static let limit = 4_000_000
+    private var bytes = 0 // Accessed only on queue, like handle.
+
+    private func openLog() throws {
+        try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let fd = open(url.path, O_WRONLY | O_CREAT | O_APPEND, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        let file = FileHandle(fileDescriptor: fd, closeOnDealloc: true)
+        bytes = Int(try file.seekToEnd())
+        handle = file
+    }
+
     public func flush() { queue.sync { try? handle?.synchronize() } }
 }
 
