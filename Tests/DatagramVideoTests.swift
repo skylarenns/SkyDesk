@@ -9,6 +9,55 @@ private struct Lottery: RandomNumberGenerator {
 }
 
 final class DatagramVideoTests: XCTestCase {
+    func testEarlyRepairRequiresRecentFastAcknowledgementsAndOnlyRunsOnce() {
+        func sender(_ samples: [Double]) -> DatagramSendBuffer {
+            var send = DatagramSendBuffer()
+            for delay in samples {
+                XCTAssertTrue(send.add(frame: 0, bytes: Data([1]), now: 0))
+                _ = send.next(budget: 1200, now: 0)
+                send.acknowledge(0, now: delay)
+            }
+            XCTAssertTrue(send.add(frame: 1, bytes: Data(repeating: 1, count: 2000), now: 0))
+            _ = send.next(budget: 1200, now: 0)
+            return send
+        }
+        let fast = [0.006, 0.009, 0.007]
+        let hole = DatagramPacket.Missing(frame: 1, range: 0...0)
+        for samples in [[], [0.002], fast + [0.055], [0.025, 0.026, 0.024], fast] {
+            var send = sender(samples)
+            send.request([hole], now: 0.003)
+            send.request([.init(frame: 1, range: 1...1)], now: 0.005)
+            guard case .data(_, 1, _, _) = send.next(budget: 1200, now: 0.005) else { return XCTFail() }
+            send.request([.init(frame: 1, range: nil), .init(frame: 1, range: 0...1)], now: 0.005)
+            XCTAssertFalse(send.pending)
+            send.request([hole, hole], now: 0.005)
+            XCTAssertEqual(send.pending, samples == fast)
+            _ = send.next(budget: 1200, now: 0.005)
+            if samples == fast {
+                for tick in 6...12 {
+                    send.request([hole], now: Double(tick) / 1000)
+                    XCTAssertFalse(send.pending)
+                }
+                send.request([hole], now: 0.014)
+                XCTAssertTrue(send.pending)
+            }
+        }
+        var burst = sender(fast)
+        XCTAssertTrue(burst.add(frame: 2, bytes: Data(repeating: 1, count: 2000), now: 0))
+        while burst.next(budget: 1200, now: 0) != nil {}
+        burst.request([hole, .init(frame: 2, range: 0...0)], now: 0.005)
+        while burst.next(budget: 1200, now: 0.005) != nil {}
+        XCTAssertEqual(burst.piecesResent, 1)
+
+        var send = sender(fast)
+        _ = send.next(budget: 1200, now: 0)
+        send.probe(now: 0.05)
+        _ = send.next(budget: 1200, now: 0.05)
+        send.request([.init(frame: 1, range: 1...1)], now: 0.055)
+        XCTAssertFalse(send.pending)
+        XCTAssertEqual(send.piecesProbed, 1)
+    }
+
     func testPacketsSurviveTheWireAndRubbishIsRejected() {
         let session = UUID()
         let packets: [DatagramPacket] = [
