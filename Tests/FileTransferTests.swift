@@ -149,6 +149,99 @@ final class FileTransferTests: XCTestCase {
         }
     }
 
+    func testSilentWindowFailsOnceAndAdvancesDespiteRepeatedACKs() throws {
+        let file = root.appendingPathComponent("large")
+        try Data(count: 3 * 1024 * 1024).write(to: file)
+        let queue = DispatchQueue(label: "silent-window")
+        let engine = FileTransferEngine(directory: root, queue: queue, bytesPerSecond: 1e10,
+                                        acknowledgementTimeout: 0.3)
+        defer { engine.close(reason: "done"); queue.sync {} }
+        let resumed = expectation(description: "second offer")
+        var offers = [UUID](), failures = [UUID]()
+        var sent = 0
+        engine.sendMessage = { message in
+            guard case .file(let event) = message else { return }
+            if event.kind == .failed { failures.append(event.id) }
+            if event.kind == .offer {
+                offers.append(event.id)
+                if offers.count == 2 { resumed.fulfill() }
+            }
+        }
+        engine.sendPacket = { packet, done in
+            let chunk = try! FileChunk(packet: packet)
+            if chunk.id == offers.first { sent += chunk.data.count }
+            done(true)
+        }
+        engine.send(fileAt: file)
+        engine.send(fileAt: file)
+        let id = try queue.sync { try XCTUnwrap(offers.first) }
+        let noise = DispatchSource.makeTimerSource(queue: queue)
+        noise.setEventHandler {
+            for bytes in [UInt64(0), UInt64.max] {
+                engine.handle(try! .control(.file(FileEvent(kind: .ack, id: id, bytes: bytes))))
+            }
+        }
+        noise.schedule(deadline: .now(), repeating: .milliseconds(40))
+        noise.activate()
+        defer { noise.cancel() }
+        wait(for: [resumed], timeout: 2)
+        queue.sync {
+            XCTAssertEqual(failures, [id])
+            XCTAssertEqual(sent, Int(FileSender.window))
+        }
+    }
+
+    func testSlowProgressThenMissingSaveConfirmation() throws {
+        let file = root.appendingPathComponent("slow")
+        try Data(count: 4).write(to: file)
+        let queue = DispatchQueue(label: "slow-acks")
+        let engine = FileTransferEngine(directory: root, queue: queue, acknowledgementTimeout: 0.4)
+        defer { engine.close(reason: "done"); queue.sync {} }
+        let complete = expectation(description: "all bytes acknowledged")
+        let failed = expectation(description: "missing saved reply")
+        engine.sendMessage = { message in
+            guard case .file(let event) = message else { return }
+            if event.kind == .complete { complete.fulfill() }
+            if event.kind == .failed { failed.fulfill() }
+        }
+        engine.sendPacket = { [weak engine] packet, done in
+            let id = try! FileChunk(packet: packet).id
+            done(true)
+            for bytes in 1...4 {
+                queue.asyncAfter(deadline: .now() + Double(bytes) * 0.16) { [weak engine] in
+                    engine?.handle(try! .control(.file(FileEvent(kind: .ack, id: id, bytes: UInt64(bytes)))))
+                }
+            }
+        }
+        engine.send(fileAt: file)
+        wait(for: [complete, failed], timeout: 3, enforceOrder: true)
+    }
+
+    func testDisconnectThenCloseCancelsWatchdogAndIgnoresLateReply() throws {
+        let file = root.appendingPathComponent("queued")
+        try Data(count: 1).write(to: file)
+        let queue = DispatchQueue(label: "disconnect")
+        let engine = FileTransferEngine(directory: root, queue: queue, acknowledgementTimeout: 0.2)
+        let second = expectation(description: "second packet")
+        var reply: ((Bool) -> Void)?
+        var failures = [String]()
+        engine.sendPacket = { _, done in
+            if reply == nil { reply = done; done(false) }
+            else { reply = done; second.fulfill() }
+        }
+        engine.onProgress = { if case .failed(let reason) = $0.state { failures.append(reason) } }
+        for _ in 0..<3 { engine.send(fileAt: file) }
+        wait(for: [second], timeout: 2)
+        engine.close(reason: "Disconnected")
+        queue.sync { reply?(true) }
+        let drained = expectation(description: "past timeout")
+        queue.asyncAfter(deadline: .now() + 0.3) { drained.fulfill() }
+        wait(for: [drained], timeout: 2)
+        queue.sync {
+            XCTAssertEqual(failures, ["The connection dropped while sending.", "Disconnected", "Disconnected"])
+        }
+    }
+
     func testClosingFailsActiveTransfersAndRemovesPartials() throws {
         let dir = root.appendingPathComponent("in")
         let engine = FileTransferEngine(directory: dir, queue: DispatchQueue(label: "x"))

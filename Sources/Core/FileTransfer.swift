@@ -189,6 +189,9 @@ public final class FileTransferEngine {
     public let queue: DispatchQueue
     private let receiver: FileReceiver
     private let bytesPerSecond: Double
+    private let acknowledgementTimeout: TimeInterval
+    private var watchdog: DispatchSourceTimer?
+    private var pacedUntil = DispatchTime.now()
     private var pending: [(url: URL, name: String?)] = []
     private var current: FileSender?
     private var currentProgress: Progress?
@@ -198,7 +201,9 @@ public final class FileTransferEngine {
     private var closed = false
 
     /// `bytesPerSecond` paces sending so a big file can't fill the Wi-Fi queue in front of the video stream.
-    public init(directory: URL, queue: DispatchQueue, bytesPerSecond: Double = 12_500_000) {
+    public init(directory: URL, queue: DispatchQueue, bytesPerSecond: Double = 12_500_000,
+                acknowledgementTimeout: TimeInterval = 120) {
+        self.acknowledgementTimeout = acknowledgementTimeout
         receiver = FileReceiver(directory: directory); self.queue = queue; self.bytesPerSecond = bytesPerSecond
     }
     public func send(fileAt url: URL, name: String? = nil) {
@@ -266,7 +271,11 @@ public final class FileTransferEngine {
             onProgress?(progress)
         case .ack:
             guard let sender = current, sender.id == event.id, let bytes = event.bytes else { return }
+            let previous = sender.acked
             sender.acknowledge(bytes)
+            guard sender.acked > previous else { return }
+            // A fast ACK can arrive before our own pacing delay ends.
+            watchdog?.schedule(deadline: max(.now(), pacedUntil) + acknowledgementTimeout)
             report(outgoingDone: bytes)
             pump()
         case .saved:
@@ -289,6 +298,8 @@ public final class FileTransferEngine {
     private func clearCurrent() {
         current = nil; currentProgress = nil
         pumping = false
+        watchdog?.cancel()
+        watchdog = nil
     }
     private func startNext() {
         guard current == nil, !pending.isEmpty else { return }
@@ -296,6 +307,14 @@ public final class FileTransferEngine {
         do {
             let sender = try FileSender(url: item.url, name: item.name)
             current = sender
+            let timer = DispatchSource.makeTimerSource(queue: queue)
+            timer.setEventHandler { [weak self, id = sender.id] in
+                guard let self, self.current?.id == id else { return }
+                self.failCurrent("The receiver stopped responding during the file transfer.")
+            }
+            watchdog = timer
+            timer.schedule(deadline: .now() + acknowledgementTimeout)
+            timer.activate()
             let progress = Progress(id: sender.id, name: sender.name, size: sender.size, done: 0, outgoing: true, state: .active)
             currentProgress = progress; onProgress?(progress)
             sendMessage?(.file(FileEvent(kind: .offer, id: sender.id, name: sender.name, size: sender.size)))
@@ -312,6 +331,7 @@ public final class FileTransferEngine {
         if sender.allSent {
             if sender.sent == sender.acked, currentProgress?.state == .active, !completeSent.contains(sender.id) {
                 completeSent.insert(sender.id)
+                watchdog?.schedule(deadline: .now() + acknowledgementTimeout)
                 sendMessage?(.file(FileEvent(kind: .complete, id: sender.id)))
             }
             return
@@ -321,6 +341,7 @@ public final class FileTransferEngine {
             pumping = true
             let delay = Double(chunk.data.count) / bytesPerSecond
             let started = DispatchTime.now()
+            pacedUntil = started + delay
             sendPacket?(chunk.packet()) { [weak self] ok in
                 guard let self else { return }
                 self.queue.asyncAfter(deadline: started + delay) {
