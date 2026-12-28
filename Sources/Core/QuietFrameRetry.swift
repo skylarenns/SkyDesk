@@ -54,3 +54,28 @@ final class QuietFrameRetry {
         return sequence
     }
 }
+
+/// Serialized by DisplayCapture's lock.
+struct CaptureLifecycle {
+    private(set) var active = true
+    private(set) var paused = false
+    private(set) var epoch: UInt64 = 0
+
+    mutating func stop(_ retry: QuietFrameRetry) {
+        active = false
+        epoch &+= 1
+        retry.reset()
+    }
+
+    mutating func setPaused(_ value: Bool, retry: QuietFrameRetry) -> Bool {
+        guard active, paused != value else { return false }
+        paused = value
+        epoch &+= 1
+        retry.reset()
+        return true
+    }
+
+    // Reset preserves the sequence counter. Suppressing an assigned number
+    // would block DatagramReceiveBuffer even for a subsequent TCP keyframe.
+    var canDeliverReservedFrame: Bool { active }
+}

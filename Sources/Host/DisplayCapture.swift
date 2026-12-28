@@ -8,13 +8,9 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     private var stream: SCStream?
     private let encoder: HEVCEncoder
     private let lock = NSLock()
-    // Serialize the final epoch check and router handoff with pause/stop without
-    // blocking new captures on packet serialization.
-    private let delivery = NSLock()
+    private let delivery = NSLock() // Serialize stop with the final router handoff.
     private let retry: QuietFrameRetry
-    private var epoch: UInt64 = 0
-    private var active = true
-    private var paused = false
+    private var lifecycle = CaptureLifecycle()
     private var configuration = SCStreamConfiguration()
     private var keyframeNeeded = false
     private var received = 0
@@ -103,21 +99,14 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     private func invalidate() {
         delivery.lock(); defer { delivery.unlock() }
-        lock.withLock {
-            active = false
-            epoch &+= 1
-            retry.reset()
-        }
+        lock.withLock { lifecycle.stop(retry) }
     }
-    /// While paused nothing is encoded or sent; the first frame after resuming is a keyframe for a fresh decoder.
+    /// Pause stops new submissions. Already reserved frames must drain in sequence.
     func setPaused(_ value: Bool) {
-        delivery.lock(); defer { delivery.unlock() }
         lock.withLock {
-            guard active, paused != value else { return }
-            paused = value
-            epoch &+= 1
-            retry.reset()
+            guard lifecycle.setPaused(value, retry: retry) else { return }
             if !value {
+                let epoch = lifecycle.epoch
                 keyframeNeeded = true
                 queue.async { [weak self, epoch] in self?.resendLatest(epoch: epoch) }
             }
@@ -129,7 +118,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         configuration.showsCursor = show
         try await stream.updateConfiguration(configuration)
     }
-    var isPaused: Bool { lock.withLock { paused } }
+    var isPaused: Bool { lock.withLock { lifecycle.paused } }
     /// Applied on the capture queue, in order with the frames being encoded.
     func setBitrate(_ bitrate: Int) { queue.async { [weak self] in self?.encoder.setBitrate(bitrate) } }
     func statistics() -> (captured: Int, frames: Int, skipped: Int, encodeMS: Double, bytes: Int) {
@@ -147,7 +136,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
         // Kept so a resume can resend the current screen even if it never changes again.
         latestImage = image
         latestTimestamp = sampleBuffer.presentationTimeStamp
-        lock.lock(); let enabled = active && !paused; captured += 1; let session = epoch; lock.unlock()
+        lock.lock(); let enabled = lifecycle.active && !lifecycle.paused; captured += 1; let session = lifecycle.epoch; lock.unlock()
         guard enabled else { return }
         let now = monotonicNanos()
         // Measured against every changed frame, including ones the window drops, so only a real pause counts.
@@ -176,12 +165,11 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             // Even an invalidated timer must disarm itself. Reset cleared its pending frame.
             reservation = retry.retry(wake, now: now) { [weak self] in self?.schedule($0) }
         } else {
-            guard active, !paused, session == epoch, !resume || keyframeNeeded else { lock.unlock(); return }
+            guard lifecycle.active, !lifecycle.paused, session == lifecycle.epoch, !resume || keyframeNeeded else { lock.unlock(); return }
             reservation = retry.capture(now: now, schedule: schedule)
             if reservation == nil { skipped += 1 }
         }
         guard let sequence = reservation else { lock.unlock(); return }
-        let submittedEpoch = epoch
         let forceKeyframe = keyframeNeeded
         keyframeNeeded = false
         lock.unlock()
@@ -192,7 +180,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
             guard let self else { return }
             self.delivery.lock()
             defer { self.delivery.unlock() }
-            guard self.lock.withLock({ self.active && !self.paused && submittedEpoch == self.epoch }) else { return }
+            guard self.lock.withLock({ self.lifecycle.canDeliverReservedFrame }) else { return }
             switch result {
             case .success(let frame):
                 self.lock.lock()
@@ -210,7 +198,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     }
     /// Capture queue only: re-encodes the newest screen image as a keyframe.
     private func resendLatest(epoch: UInt64) {
-        guard let image = latestImage, lock.withLock({ active && !paused }) else { return }
+        guard let image = latestImage, lock.withLock({ lifecycle.active && !lifecycle.paused }) else { return }
         submit(image, now: monotonicNanos(), timestamp: CMClockGetTime(CMClockGetHostTimeClock()), session: epoch, resume: true)
     }
 }

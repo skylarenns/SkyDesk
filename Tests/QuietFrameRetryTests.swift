@@ -117,4 +117,33 @@ final class QuietFrameRetryTests: XCTestCase {
         XCTAssertNotNil(retry.retry(wakes.removeFirst(), now: 145_000_000, schedule: schedule))
         XCTAssertTrue(wakes.isEmpty)
     }
+
+    func testReservedCompletionAcrossPauseKeepsResumeInOrder() throws {
+        for completeDuringPause in [true, false] {
+            let retry = QuietFrameRetry(window: .streaming(fps: 120), fps: 120)
+            var lifecycle = CaptureLifecycle()
+            var receiver = DatagramReceiveBuffer(first: 1)
+            var delivered = [UInt64]()
+            var wakes = [QuietFrameRetry.Wake]()
+            func schedule(_ wake: QuietFrameRetry.Wake) { wakes.append(wake) }
+            func complete(_ id: UInt64) {
+                guard lifecycle.canDeliverReservedFrame else { return }
+                delivered += receiver.insert(frame: id, bytes: Data([UInt8(id)])).map(\.frame)
+            }
+            let first = try XCTUnwrap(retry.capture(now: 0, schedule: schedule))
+            complete(first)
+            let second = try XCTUnwrap(retry.capture(now: 1, schedule: schedule))
+            XCTAssertNil(retry.capture(now: 2, schedule: schedule))
+            XCTAssertTrue(lifecycle.setPaused(true, retry: retry))
+            if completeDuringPause { complete(second) }
+            XCTAssertTrue(lifecycle.setPaused(false, retry: retry))
+            let resume = try XCTUnwrap(retry.capture(now: 3, schedule: schedule))
+            complete(resume)
+            if !completeDuringPause { complete(second) }
+            XCTAssertEqual(delivered, [1, 2, 3])
+            XCTAssertNil(retry.retry(wakes.removeFirst(), now: 60_000_000, schedule: schedule))
+            lifecycle.stop(retry)
+            XCTAssertFalse(lifecycle.canDeliverReservedFrame)
+        }
+    }
 }
