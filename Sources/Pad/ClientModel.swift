@@ -799,7 +799,7 @@ final class ClientModel: ObservableObject {
         order.onFrame = { [weak video, weak control] _, payload in
             do {
                 let received = monotonicNanos()
-                let frame = try VideoFrame(data: payload)
+                let frame = try VideoFrame(data: payload, forDecode: true)
                 // Hidden in the background (no decoding allowed), or waiting for the keyframe after resuming.
                 if gate.paused || (gate.needKeyframe && !frame.keyframe) { control?.send(.frameAck(frame.sequence)); return }
                 gate.needKeyframe = false

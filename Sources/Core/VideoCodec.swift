@@ -168,20 +168,23 @@ public final class HEVCDecoder {
         [kCVPixelBufferPixelFormatTypeKey: chroma444 ? kCVPixelFormatType_444YpCbCr8BiPlanarVideoRange : kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange,
          kCVPixelBufferMetalCompatibilityKey: true, kCVPixelBufferIOSurfacePropertiesKey: [:] as CFDictionary]
     }
+    // Read-only compressed input. NSData provides a stable pointer even for inline Data.
+    // The block owns the closure (and thus storage) through asynchronous decoding.
+    static func decodeBlock(_ storage: NSData) throws -> CMBlockBuffer {
+        guard storage.length > 0 else { throw DeskError.invalid("Empty decode buffer.") }
+        let buffer = UnsafeMutableRawBufferPointer(start: UnsafeMutableRawPointer(mutating: storage.bytes),
+                                                   count: storage.length)
+        return try CMBlockBuffer(buffer: buffer, deallocator: { _, _ in
+            withExtendedLifetime(storage) {}
+        })
+    }
+
     public func decode(_ frame: VideoFrame, completion: @escaping (Result<CVPixelBuffer, Error>) -> Void) throws {
         if frame.keyframe, frame.parameterSets != parameters {
             try configure(frame.parameterSets)
         }
         guard let session, let format else { throw DeskError.invalid("Video arrived before its HEVC keyframe.") }
-        var block: CMBlockBuffer?
-        try checkVT(CMBlockBufferCreateWithMemoryBlock(allocator: kCFAllocatorDefault, memoryBlock: nil,
-            blockLength: frame.bytes.count, blockAllocator: kCFAllocatorDefault, customBlockSource: nil,
-            offsetToData: 0, dataLength: frame.bytes.count, flags: 0, blockBufferOut: &block), "Allocate decode buffer")
-        guard let block else { throw DeskError.invalid("No decode buffer.") }
-        try frame.bytes.withUnsafeBytes { bytes in
-            try checkVT(CMBlockBufferReplaceDataBytes(with: bytes.baseAddress!, blockBuffer: block,
-                offsetIntoDestination: 0, dataLength: bytes.count), "Copy decode buffer")
-        }
+        let block = try Self.decodeBlock(frame.bytes as NSData)
         var timing = CMSampleTimingInfo(duration: .invalid,
             presentationTimeStamp: CMTime(value: Int64(clamping: frame.captureTime), timescale: 1_000_000_000), decodeTimeStamp: .invalid)
         var size = frame.bytes.count
