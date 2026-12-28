@@ -58,6 +58,8 @@ public struct RecentHostList: Codable, Equatable, Sendable {
         guard let index = entries.firstIndex(where: { $0.id == id }) else { return nil }
         return entries.remove(at: index)
     }
+    /// Only a known Mac identity can group addresses for automatic retries.
+    public func addresses(for host: UUID) -> [RecentHost] { entries.filter { $0.hostID == host } }
     public var mostRecent: RecentHost? { entries.first }
     public func entry(serviceName: String) -> RecentHost? { entries.first { $0.serviceName == serviceName } }
 
@@ -109,6 +111,11 @@ public enum SessionLifecycle {
 
 /// How long an automatic connection may take before the iPad shows the connection screen instead.
 public enum AutoConnect {
+    /// Bound extra probing to one retry interval and leave time for a real connection.
+    public static func retryProbeTimeout(count: Int, remaining: TimeInterval) -> TimeInterval? {
+        guard count > 1, remaining > 0.8 else { return nil }
+        return min(0.6, remaining - 0.8)
+    }
     public static let deadlineSeconds: Double = 5
     /// First launch of a new build: the Mac is usually restarting into its own update at the same moment,
     /// so keep retrying longer before showing the connection screen.

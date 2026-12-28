@@ -3,6 +3,25 @@ import XCTest
 
 final class RecentHostsTests: XCTestCase {
     private let t0 = Date(timeIntervalSince1970: 1_800_000_000)
+    func testRetryUsesKnownMacIdentityAndPreservesAddressAccounts() {
+        let host = UUID()
+        var list = RecentHostList()
+        for (address, id) in [("old", host), ("other", UUID()), ("unknown", nil), ("new", host)] {
+            list.record(address: address, name: "Mac", serviceName: "Mac", at: t0, hostID: id)
+        }
+        let routes = list.addresses(for: host)
+        XCTAssertEqual(routes.map(\.address), ["new", "old"])
+        XCTAssertEqual(Set(routes.map(\.keychainAccount)).count, 2)
+    }
+
+    func testRetryProbeLeavesHandshakeBudget() {
+        XCTAssertNil(AutoConnect.retryProbeTimeout(count: 1, remaining: 5))
+        XCTAssertNil(AutoConnect.retryProbeTimeout(count: 2, remaining: 0.8))
+        XCTAssertNil(AutoConnect.retryProbeTimeout(count: 2, remaining: -1))
+        XCTAssertEqual(AutoConnect.retryProbeTimeout(count: 2, remaining: 1) ?? 0, 0.2, accuracy: 0.001)
+        XCTAssertEqual(AutoConnect.retryProbeTimeout(count: 2, remaining: 20), 0.6)
+    }
+
     func testKeepsFiveMostRecentNewestFirstAndReportsRemoved() {
         var list = RecentHostList()
         var removed: [RecentHost] = []
