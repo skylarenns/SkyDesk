@@ -80,12 +80,6 @@ final class AddressProbe {
     }
 }
 
-/// Only touched on the video queue.
-private final class VideoGate {
-    var paused = false
-    var needKeyframe = false
-}
-
 @MainActor
 final class ClientModel: ObservableObject {
     @Published var hosts: [DiscoveredHost] = []
@@ -812,17 +806,20 @@ final class ClientModel: ObservableObject {
                 let received = monotonicNanos()
                 let frame = try VideoFrame(data: payload, forDecode: true)
                 // Hidden in the background (no decoding allowed), or waiting for the keyframe after resuming.
-                if gate.paused || (gate.needKeyframe && !frame.keyframe) { control?.send(.frameAck(frame.sequence)); return }
-                gate.needKeyframe = false
+                guard let ticket = gate.admit(keyframe: frame.keyframe) else {
+                    control?.send(.frameAck(frame.sequence))
+                    return
+                }
                 try decoder.decode(frame) { result in
-                    switch result {
-                    case .success(let image):
+                    gate.complete(ticket, result) { image in
                         let macMS = frame.encodeTime >= frame.captureTime ? Double(frame.encodeTime - frame.captureTime) / 1_000_000 : nil
                         mailbox.put(DecodedImage(pixels: image, sequence: frame.sequence, receivedAt: received, afterIdle: frame.afterIdle, macMS: macMS,
                                                  captureTime: frame.captureTime),
                                     bytes: payload.count, decodeMS: Double(monotonicNanos() - received) / 1_000_000)
+                    } close: { error in
+                        video?.close(reason: error.localizedDescription)
+                    } ack: {
                         control?.send(.frameAck(frame.sequence))
-                    case .failure(let error): video?.close(reason: error.localizedDescription)
                     }
                 }
             } catch { video?.close(reason: error.localizedDescription) }
@@ -972,7 +969,7 @@ final class ClientModel: ObservableObject {
         switch SessionLifecycle.onBackground(connected: info != nil, connecting: connecting, hostCanPause: canPause) {
         case .pauseAndHold:
             resumeTarget = activeTarget
-            if let gate = videoGate { videoQueue?.async { gate.paused = true } }
+            if let gate = videoGate { videoQueue?.async { gate.pause() } }
             audioPlayer?.setSuspended(true)
             micCapture?.setSuspended(true)
             control?.send(.pauseVideo(true))
@@ -998,7 +995,7 @@ final class ClientModel: ObservableObject {
             resumeTarget = nil
             if let gate = videoGate, let decoder {
                 // Ordered on the video queue before any frame sent after the resume request.
-                videoQueue?.async { decoder.reset(); gate.needKeyframe = true; gate.paused = false }
+                videoQueue?.async { gate.resume { decoder.reset() } }
             }
             audioPlayer?.setSuspended(false)
             micCapture?.setSuspended(false)
