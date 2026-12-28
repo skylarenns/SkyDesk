@@ -83,6 +83,31 @@ final class SessionLifecycleTests: XCTestCase {
 }
 
 final class AddressRaceTests: XCTestCase {
+    func testWaitingCanRecoverWhileAnotherRouteIsPending() {
+        var race = AddressRace(count: 3)
+        XCTAssertEqual(race.waiting(1), .wait)
+        XCTAssertEqual(race.waiting(1), .wait)
+        XCTAssertEqual(race.answered(2), .waitBriefly)
+        XCTAssertEqual(race.answered(1), .waitBriefly)
+        XCTAssertEqual(race.best, 1)
+        XCTAssertEqual(race.answered(0), .choose(0))
+    }
+    func testWaitingDoesNotDelayAnAnswerInEitherOrder() {
+        var first = AddressRace(count: 2)
+        XCTAssertEqual(first.waiting(0), .wait)
+        XCTAssertEqual(first.answered(1), .choose(1))
+        var last = AddressRace(count: 2)
+        XCTAssertEqual(last.answered(1), .waitBriefly)
+        XCTAssertEqual(last.waiting(0), .choose(1))
+    }
+    func testTerminalFailureCannotRecover() {
+        var race = AddressRace(count: 2)
+        XCTAssertEqual(race.waiting(1), .wait)
+        XCTAssertEqual(race.failed(1), .wait)
+        XCTAssertEqual(race.answered(1), .wait)
+        XCTAssertNil(race.best)
+        XCTAssertEqual(race.waiting(0), .choose(nil))
+    }
     func testNewestAddressWinsAtOnce() {
         var race = AddressRace(count: 3)
         XCTAssertEqual(race.answered(0), .choose(0))

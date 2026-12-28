@@ -29,31 +29,41 @@ struct ConnectTarget {
 final class AddressProbe {
     private var connections: [NWConnection] = []
     private var race = AddressRace(count: 0)
-    private var reported: Set<Int> = []
+    private var generation = 0
     private var completion: ((Int?) -> Void)?
     func start(_ endpoints: [NWEndpoint], timeout: TimeInterval = 2.5, completion: @escaping (Int?) -> Void) {
+        cancel()
+        let generation = self.generation
         self.completion = completion
         race = AddressRace(count: endpoints.count)
         for (index, endpoint) in endpoints.enumerated() {
             let tcp = NWProtocolTCP.Options(); tcp.connectionTimeout = Int(timeout.rounded(.up))
             let connection = NWConnection(to: endpoint, using: NWParameters(tls: nil, tcp: tcp))
             connection.stateUpdateHandler = { [weak self] state in
+                guard let self, self.generation == generation else { return }
                 switch state {
-                case .ready: self?.report(index, answered: true)
-                case .failed, .waiting: self?.report(index, answered: false)
+                case .ready: self.report(self.race.answered(index))
+                case .waiting: self.report(self.race.waiting(index))
+                case .failed: self.report(self.race.failed(index))
                 default: break
                 }
             }
             connections.append(connection)
             connection.start(queue: .main)
         }
-        DispatchQueue.main.asyncAfter(deadline: .now() + timeout) { [weak self] in self?.finish(self?.race.best) }
+        scheduleFinish(after: timeout)
     }
-    private func report(_ index: Int, answered: Bool) {
-        guard completion != nil, reported.insert(index).inserted else { return }
-        switch answered ? race.answered(index) : race.failed(index) {
+    private func scheduleFinish(after delay: TimeInterval) {
+        let generation = self.generation
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) { [weak self] in
+            guard let self, self.generation == generation else { return }
+            self.finish(self.race.best)
+        }
+    }
+    private func report(_ step: AddressRace.Step) {
+        switch step {
         case .wait: break
-        case .waitBriefly: DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in self?.finish(self?.race.best) }
+        case .waitBriefly: scheduleFinish(after: 0.35)
         case .choose(let choice): finish(choice)
         }
     }
@@ -63,6 +73,7 @@ final class AddressProbe {
         completion(choice)
     }
     func cancel() {
+        generation += 1
         completion = nil
         connections.forEach { $0.stateUpdateHandler = nil; $0.cancel() }
         connections = []
