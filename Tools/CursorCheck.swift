@@ -26,6 +26,28 @@ import AppKit
         return NSCursor(image: image, hotSpot: .zero)
     }
 
+    static func checkHotSpotChanges() {
+        let monitor = CursorMonitor(desktop: desktop)
+        var updates = [RemoteCursor]()
+        monitor.onCursor = { updates.append($0) }
+        let original = fixture(32, .black)
+        let shifted = NSCursor(image: original.image, hotSpot: CGPoint(x: 0, y: 16))
+        let invalid = NSCursor(image: original.image, hotSpot: CGPoint(x: 40, y: 0))
+        widths.removeAll()
+        monitor.poll(invalid)
+        precondition(updates.isEmpty)
+        monitor.poll(original)
+        precondition(updates.count == 1 && updates[0].hotY == 0)
+        monitor.poll(invalid)
+        monitor.poll(original)
+        precondition(updates.count == 1)
+        monitor.poll(shifted)
+        precondition(updates.count == 2 && updates[1].hotY == 0.5)
+        for _ in 0..<89 { monitor.poll(shifted) }
+        precondition(updates.count == 2 && updates[0].png == updates[1].png)
+        precondition(widths == [128])
+    }
+
     static func main() {
         _ = NSApplication.shared
         let mode = CommandLine.arguments[1]
@@ -46,6 +68,8 @@ import AppKit
         image.unlockFocus()
         monitor.poll(cursor)
         precondition(sent.count == 3 && sent[2] != sent[1])
+
+        if mode == "current" { checkHotSpotChanges() }
 
         func measure(_ name: String, _ a: NSCursor, _ b: NSCursor) {
             let m = CursorMonitor(desktop: desktop)
