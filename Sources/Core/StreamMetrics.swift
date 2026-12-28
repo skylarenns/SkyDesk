@@ -31,9 +31,31 @@ public struct RollingSamples {
     public func percentile(_ fraction: Double, now: UInt64, minimumSamples: Int) -> Double? {
         let slice = recent(now: now)
         guard slice.count >= max(1, minimumSamples) else { return nil }
-        let sorted = slice.sorted()
-        let rank = Int((fraction * Double(sorted.count)).rounded(.up))
-        return sorted[min(sorted.count - 1, max(0, rank - 1))]
+        let rank = Int((fraction * Double(slice.count)).rounded(.up))
+        let index = min(slice.count - 1, max(0, rank - 1))
+        let tailCount = slice.count - index
+        guard tailCount <= 32 else { return slice.sorted()[index] }
+
+        // Ascending samples would replace the heap root on every iteration.
+        if !zip(slice, slice.dropFirst()).contains(where: { $0 > $1 }) {
+            return slice[slice.startIndex + index]
+        }
+
+        // Keep the largest tailCount values in a min-heap. Its root is the requested rank.
+        var heap = slice.prefix(tailCount).sorted()
+        for value in slice.dropFirst(tailCount) where value > heap[0] {
+            var parent = 0
+            while parent * 2 + 1 < tailCount {
+                var child = parent * 2 + 1
+                if child + 1 < tailCount, heap[child + 1] < heap[child] { child += 1 }
+                if value <= heap[child] { break }
+                heap[parent] = heap[child]
+                parent = child
+            }
+            heap[parent] = value
+        }
+        // Stable sorting preserves the original order of equal signed zeros.
+        return heap[0] == 0 ? slice.sorted()[index] : heap[0]
     }
 }
 
