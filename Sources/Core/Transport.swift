@@ -213,13 +213,14 @@ public final class SecureChannel {
             guard let self, !self.closed, self.ready else { completion?(false); return }
             do {
                 let bytes = try packet.encoded()
-                guard self.pendingBytes + bytes.count <= self.maxPendingBytes, self.pendingMessages < 256 else {
+                let byteCount = bytes.count
+                guard self.pendingBytes + byteCount <= self.maxPendingBytes, self.pendingMessages < 256 else {
                     self.finish("Connection stalled; reconnect to resume."); completion?(false); return
                 }
-                self.pendingBytes += bytes.count; self.pendingMessages += 1
+                self.pendingBytes += byteCount; self.pendingMessages += 1
                 self.connection.send(content: bytes, completion: .contentProcessed { [weak self] error in
                     guard let self else { return }
-                    self.pendingBytes -= bytes.count; self.pendingMessages -= 1
+                    self.pendingBytes -= byteCount; self.pendingMessages -= 1
                     if let error { self.finish(error.localizedDescription) }
                     completion?(error == nil)
                 })
