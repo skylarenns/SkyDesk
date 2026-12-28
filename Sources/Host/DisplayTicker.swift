@@ -11,6 +11,8 @@ final class DisplayTicker: NSObject {
     private var timer: Timer?
     private var watchdog: Timer?
     private var lastRefresh = 0.0
+    private var retryAfter: [UInt32: Double] = [:]
+    private var nextDiagnostic = 0.0
     /// The screen to follow; the main screen if this gives none.
     var screen: () -> NSScreen? = { nil }
     init(_ onTick: @escaping (Double) -> Bool) { self.onTick = onTick }
@@ -18,6 +20,12 @@ final class DisplayTicker: NSObject {
     func start() {
         guard !running else { return }
         guard let screen = screen() ?? NSScreen.main else { startTimer(); return }
+        let display = (screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value
+        let now = CACurrentMediaTime()
+        if !retryAfter.isEmpty {
+            retryAfter = retryAfter.filter { $0.value > now }
+            if let display, retryAfter[display] != nil { startTimer(); return }
+        }
         let link = screen.displayLink(target: self, selector: #selector(tick(_:)))
         let fastest = Float(max(60, screen.maximumFramesPerSecond))
         link.preferredFrameRateRange = CAFrameRateRange(minimum: fastest, maximum: fastest, preferred: fastest)
@@ -30,7 +38,13 @@ final class DisplayTicker: NSObject {
             MainActor.assumeIsolated {
                 guard let self, self.watchdog === source,
                       CACurrentMediaTime() - self.lastRefresh >= 0.1 else { return }
-                // Retire the link before dispatching timer ticks. Retry display pacing next run.
+                // Avoid paying the stall timeout for every gesture on a silent display.
+                let failedAt = CACurrentMediaTime()
+                if let display { self.retryAfter[display] = failedAt + 2 }
+                if failedAt >= self.nextDiagnostic {
+                    self.nextDiagnostic = failedAt + 30
+                    MetricsLog.shared.append("host  scroll display link stalled; using a 120 Hz timer")
+                }
                 self.stop()
                 self.startTimer()
             }
