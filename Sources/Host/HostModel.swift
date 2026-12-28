@@ -631,7 +631,8 @@ final class HostModel: ObservableObject {
             // The microphone goes straight to its player, never through the main thread.
             if let sink = micRoute.sink(for: channel.id) { sink.handle(packet); return }
             var pongSent = false
-            if let message = try? packet.controlMessage() {
+            let decoded = Result { try packet.controlMessage() }
+            if case .success(let message) = decoded {
                 switch fastPath.handle(message, channel: channel.id, reply: { channel.send($0) }) {
                 case .handled: return
                 case .pongSent: pongSent = true
@@ -640,7 +641,7 @@ final class HostModel: ObservableObject {
             }
             // Everything else keeps its arrival order on the main actor.
             DispatchQueue.main.async {
-                MainActor.assumeIsolated { self?.receive(packet, from: channel, pongSent: pongSent) }
+                MainActor.assumeIsolated { self?.receive(decoded, from: channel, pongSent: pongSent) }
             }
         }
         channel.onClose = { [weak self, weak channel] reason in
@@ -680,10 +681,10 @@ final class HostModel: ObservableObject {
             else if self.control == nil || self.video == nil { self.disconnect(.padLeft) }
         }
     }
-    private func receive(_ packet: WirePacket, from channel: SecureChannel, pongSent: Bool = false) {
+    private func receive(_ decoded: Result<ControlMessage, Error>, from channel: SecureChannel, pongSent: Bool = false) {
         guard channels[channel.id] != nil else { return }
         do {
-            let message = try packet.controlMessage()
+            let message = try decoded.get()
             if channel === audioChannel {
                 guard case .audioPlaying(let playing) = message else { throw DeskError.invalid("Unexpected message on the sound channel.") }
                 audio?.setPadPlaying(playing)
