@@ -5,6 +5,7 @@ import AVFoundation
 /// Everything runs on its own queue.
 final class AudioPlayer {
     private let queue = DispatchQueue(label: "skydesk.audio.play", qos: .userInteractive)
+    private let owner = AudioSessionOwner(.playback)
     private var engine: AVAudioEngine?
     private var node: AVAudioPlayerNode?
     private var decoder: OpusDecoder?
@@ -28,6 +29,7 @@ final class AudioPlayer {
 
     func configure(_ info: AudioStreamInfo) {
         queue.async { [self] in
+            guard !owner.stopped else { return }
             do {
                 decoder = try OpusDecoder(info: info)
                 sampleRate = info.sampleRate
@@ -88,13 +90,13 @@ final class AudioPlayer {
             else { jitter.restart() }
         }
     }
-    func stop() { queue.async { [self] in teardown() } }
+    func stop() { queue.async { [self] in owner.stop(); teardown() } }
 
     private func startEngine() throws {
         guard let decoder else { return }
         let session = AVAudioSession.sharedInstance()
         // The session is shared with the microphone (MicCapture.swift).
-        try PadAudioSession.set(playing: true)
+        try PadAudioSession.acquire(owner)
         let engine = AVAudioEngine(), node = AVAudioPlayerNode()
         engine.attach(node)
         engine.connect(node, to: engine.mainMixerNode, format: decoder.format)
@@ -133,7 +135,7 @@ final class AudioPlayer {
         node?.stop(); engine?.stop()
         engine = nil; node = nil; decoder = nil
         report(false)
-        try? PadAudioSession.set(playing: false)
+        PadAudioSession.release(owner)
     }
     private func report(_ playing: Bool) {
         guard reportedPlaying != playing else { return }
