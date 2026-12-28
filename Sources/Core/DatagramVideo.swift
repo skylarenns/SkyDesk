@@ -151,7 +151,9 @@ public struct DatagramSendBuffer {
     /// being lost.
     public private(set) var acknowledgeTime: Double?
     private var acknowledgeSamples: [Double] = []
-    /// A piece is not sent again within this time of its last sending: the first copy may still be on its way.
+    private var fastAcknowledgements = 0
+    private var nextEarlyRepair = 0.0
+    /// Normal minimum resend interval. A first single-piece repair on a fast link may go sooner.
     public var resendSpacing = 0.008
     /// An unacknowledged frame gets its last piece sent again after this long (and never before an acknowledgement
     /// could reasonably have arrived), in case all of it or its tail was lost and nothing came after it for the
@@ -201,15 +203,33 @@ public struct DatagramSendBuffer {
             if acknowledgeSamples.count > 32 { acknowledgeSamples.removeFirst() }
             acknowledgeTime = acknowledgeSamples.min()
         }
+        if let now, !entry.repaired, entry.probes == 0, now >= entry.sentAt, now - entry.sentAt <= 0.012 {
+            fastAcknowledgements = min(3, fastAcknowledgements + 1)
+        } else {
+            fastAcknowledgements = 0
+        }
     }
     /// The iPad says these pieces are missing: they jump the queue, unless a copy was sent a moment ago.
     public mutating func request(_ missing: [DatagramPacket.Missing], now: Double) {
         for item in missing {
             guard let entry = frames[item.frame] else { continue }      // already acknowledged, or it went over TCP
             let range = item.range ?? 0...(entry.pieces.count - 1)
+            // A fast round trip can put the first NACK inside the 8 ms guard. Missing it
+            // costs a full NACK interval. Allow one early copy per frame, only after
+            // consecutive fast decode ACKs (the rolling minimum can outlive a route change).
+            let early = item.range != nil && range.lowerBound == range.upperBound
+                && !entry.repaired && entry.probes == 0 && entry.parityGroup == nil
+                && resendSpacing == 0.008 && fastAcknowledgements == 3 && now >= nextEarlyRepair
+            let wait = early ? 0.004 : resendWait
             for index in range where index < entry.pieces.count {
                 // Never sent yet: it is still in the queue and will go out in its turn.
-                guard entry.lastSent[index] >= 0, now - entry.lastSent[index] >= resendWait else { continue }
+                guard entry.lastSent[index] >= 0, now - entry.lastSent[index] >= wait else { continue }
+                // Reordering can look like loss. Limit speculative copies to one per
+                // half-second bitrate sample, even on streams of very small frames.
+                if early && now - entry.lastSent[index] < resendWait {
+                    fastAcknowledgements = 0
+                    nextEarlyRepair = now + 0.5
+                }
                 let piece = Piece(frame: item.frame, index: index)
                 if let asked = probing.firstIndex(of: piece) { probing.remove(at: asked) }      // the iPad wants it: count it as loss
                 frames[item.frame]?.repaired = true
@@ -278,7 +298,7 @@ public struct DatagramSendBuffer {
     public func unacknowledged() -> [(frame: UInt64, bytes: Data)] {
         frames.keys.sorted().map { key in (key, frames[key]!.bytes) }
     }
-    public mutating func removeAll() { frames.removeAll(); urgent.removeAll(); probing.removeAll(); queued.removeAll(); queuedHead = 0; bytesHeld = 0 }
+    public mutating func removeAll() { nextEarlyRepair = 0; fastAcknowledgements = 0; frames.removeAll(); urgent.removeAll(); probing.removeAll(); queued.removeAll(); queuedHead = 0; bytesHeld = 0 }
 }
 
 /// iPad side: puts frames back together and releases them complete and in order, whichever way they arrived
