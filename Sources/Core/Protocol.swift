@@ -42,6 +42,8 @@ public struct WirePacket {
 /// Incremental framing; reject the length before allocating or waiting for a body.
 public struct WireParser {
     private var buffer = Data()
+    // Total size of the validated, incomplete packet at the front after compaction.
+    private var pendingPacketSize = 0
     public init() {}
     public static func limit(_ kind: WireKind) -> Int {
         switch kind {
@@ -54,6 +56,8 @@ public struct WireParser {
     public mutating func append(_ data: Data) throws -> [WirePacket] {
         guard data.count <= 64 * 1_024 else { throw DeskError.invalid("Receive chunk too large.") }
         buffer.append(data)
+        guard buffer.count >= pendingPacketSize else { return [] }
+        pendingPacketSize = 0
         var packets: [WirePacket] = []
         var offset = 0
         while buffer.count - offset >= 12 {
@@ -67,7 +71,10 @@ public struct WireParser {
             guard length > 0, length <= Self.limit(kind) else {
                 throw DeskError.invalid("Invalid packet length.")
             }
-            guard buffer.count - offset >= 12 + length else { break }
+            guard buffer.count - offset >= 12 + length else {
+                pendingPacketSize = 12 + length
+                break
+            }
             packets.append(WirePacket(kind: kind, payload: buffer.subdata(in: h + 12..<h + 12 + length)))
             offset += 12 + length
         }
