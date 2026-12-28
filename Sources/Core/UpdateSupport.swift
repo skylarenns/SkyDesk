@@ -161,7 +161,7 @@ public final class UpdateServer {
         }
         connection.start(queue: queue)
         read(connection, buffer: Data())
-        queue.asyncAfter(deadline: .now() + 300) { connection.cancel() }
+        queue.asyncAfter(deadline: .now() + 300) { [weak connection] in connection?.cancel() }
     }
     private func read(_ connection: NWConnection, buffer: Data) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 16_384) { [weak self] data, _, complete, error in
@@ -236,7 +236,7 @@ public final class UpdateServer {
     private func closeGracefully(_ connection: NWConnection) {
         connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in })
         drain(connection)
-        queue.asyncAfter(deadline: .now() + 60) { connection.cancel() }
+        queue.asyncAfter(deadline: .now() + 60) { [weak connection] in connection?.cancel() }
     }
     private func drain(_ connection: NWConnection) {
         connection.receive(minimumIncompleteLength: 1, maximumLength: 4_096) { [weak self] _, _, complete, error in
