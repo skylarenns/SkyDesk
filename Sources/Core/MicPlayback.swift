@@ -125,7 +125,10 @@ public final class MicrophoneAlias {
         guard !stale.isEmpty else { return }
         for entry in stale { AudioHardwareDestroyAggregateDevice(entry.id) }
         // The list of devices follows a moment later; a new one under the same identifier must wait for that.
-        for _ in 0..<40 where device != nil { usleep(25_000) }
+        for _ in 0..<40 {
+            guard device != nil else { break }
+            usleep(25_000)
+        }
     }
     private static func restoreDefault(input: Bool, to before: AudioDeviceID, unless made: AudioDeviceID) {
         guard before != kAudioObjectUnknown, SoundOutputs.defaultDevice(input: input) == made else { return }
