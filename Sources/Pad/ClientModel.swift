@@ -944,6 +944,7 @@ final class ClientModel: ObservableObject {
     private func endSession(reason: String?, keepDeadline: Bool = false) {
         staging.cancel()
         staging = FileStaging()
+        manualPaste = nil
         token = UUID()
         if fullColourUnproven {
             // The session ended before a single 4:4:4 frame reached the screen: don't walk into that again.
@@ -983,6 +984,7 @@ final class ClientModel: ObservableObject {
     /// iPadOS keeps an app running for about 30 s after it leaves the screen when it asks for a background task.
     /// During that time the link stays up with video paused; after it, the session ends and resumes on return.
     func enterBackground() {
+        manualPaste = nil
         inBackground = true
         if let since = onScreenSince { onScreenBefore += CACurrentMediaTime() - since; onScreenSince = nil }
         pasteboardCountWhenLeft = UIPasteboard.general.changeCount
@@ -1205,10 +1207,39 @@ final class ClientModel: ObservableObject {
         }
         releaseInput()
     }
+    // Only the main actor owns a pending request. Dropping it also skips queued reads.
+    private final class ManualPaste: Sendable {}
+    private var manualPaste: ManualPaste?
+
     func sendClipboard() {
-        guard let text = UIPasteboard.general.string else { notice = "iPad clipboard contains no text."; return }
-        guard text.utf8.count <= 8192 else { notice = "Clipboard text exceeds the 8 KiB limit."; return }
-        control?.send(.clipboard(text)); notice = "Clipboard sent to Mac."
+        guard manualPaste == nil, !inBackground, info != nil, control != nil else { return }
+        let request = ManualPaste()
+        manualPaste = request
+        let session = token
+        // Snapshot the non-prompting counter at the tap, before waiting behind automatic sync.
+        let count = UIPasteboard.general.changeCount
+        pasteboardQueue.async { [weak self, weak request] in
+            guard let request else { return }
+            let board = UIPasteboard.general
+            let text = board.changeCount == count ? board.string : nil
+            let changed = board.changeCount != count
+            let oversized = (text?.utf8.count ?? 0) > 8192
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.manualPaste === request else { return }
+                self.manualPaste = nil
+                guard self.token == session, !self.inBackground, self.info != nil, let control = self.control else { return }
+                if changed || UIPasteboard.general.changeCount != count {
+                    self.notice = "Clipboard changed. Tap Send again."
+                } else if oversized {
+                    self.notice = "Clipboard text exceeds the 8 KiB limit."
+                } else if let text, !text.isEmpty {
+                    control.send(.clipboard(text))
+                    self.notice = "Clipboard sent to Mac."
+                } else {
+                    self.notice = "No readable text on the iPad clipboard."
+                }
+            }
+        }
     }
     func getClipboard() { control?.send(.clipboardRequest) }
     var clipboardSyncing: Bool { clipboard != nil }
@@ -1267,7 +1298,7 @@ final class ClientModel: ObservableObject {
     /// while SkyDesk is in front was copied on the Mac, which sends it itself, and polling read every Universal
     /// Clipboard update from the Mac too, so iPadOS showed "Paste from …MacBook Pro" over and over (2026-11-13).
     ///
-    /// Every pasteboard call runs on `pasteboardQueue`, never the main thread: reading text another app copied can
+    /// Automatic sync polling runs on `pasteboardQueue`, never the main thread: reading text another app copied can
     /// wait on iPadOS's "Allow Paste?" prompt, and doing that on main froze SkyDesk for up to 10.5 s
     /// (build 17, 2026-11-13 00:08, MAIN THREAD STALLED at tick:start). One check at a time.
     func checkClipboard() {
