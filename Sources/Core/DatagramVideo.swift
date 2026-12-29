@@ -35,6 +35,19 @@ public enum DatagramPacket: Equatable {
     public static let maximumNacks = 120
     public static let largestParityGroup = 32
 
+    /// Keep each outbound NACK within the video payload budget. The wire format
+    /// still accepts 120 entries, also the limit returned by missing(now:) per tick.
+    static func sendNacks(_ missing: [Missing], send: (Data) -> Void) {
+        guard !missing.isEmpty else { return }
+        let perPacket = (payloadSize - 2) / 12 // type + count, then frame + two indices
+        if missing.count <= perPacket {
+            send(DatagramPacket.nack(missing).encoded())
+            return
+        }
+        send(DatagramPacket.nack(Array(missing.prefix(perPacket))).encoded())
+        send(DatagramPacket.nack(Array(missing.dropFirst(perPacket))).encoded())
+    }
+
     public func encoded() -> Data {
         var data = Data()
         switch self {
