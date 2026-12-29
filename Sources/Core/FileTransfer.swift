@@ -203,7 +203,19 @@ public final class FileTransferEngine {
     private let acknowledgementTimeout: TimeInterval
     private var watchdog: DispatchSourceTimer?
     private var pacedUntil = DispatchTime.now()
-    private var pending: [(url: URL, name: String?)] = []
+    private typealias PendingFile = (url: URL, name: String?)
+    private var pending: [PendingFile] = []
+    private var ready: [PendingFile] = []
+
+    // Reverse each batch once so popLast releases each URL without shifting the rest.
+    private func nextPending() -> PendingFile? {
+        if ready.isEmpty {
+            if pending.count <= 1 { return pending.popLast() }
+            swap(&ready, &pending)
+            ready.reverse()
+        }
+        return ready.popLast()
+    }
     private var current: FileSender? {
         didSet {
             guard let id = oldValue?.id, id != current?.id else { return }
@@ -258,11 +270,11 @@ public final class FileTransferEngine {
             lastReport.removeAll()
             completeSent.removeAll()
             if var progress = currentProgress { progress.state = .failed(reason); onProgress?(progress) }
-            for item in pending {
+            while let item = nextPending() {
                 onProgress?(Progress(id: UUID(), name: FileNames.sanitized(item.name ?? item.url.lastPathComponent), size: 0, done: 0,
                                      outgoing: true, state: .failed(reason)))
             }
-            pending.removeAll(); clearCurrent()
+            pending.removeAll(); ready.removeAll(); clearCurrent()
         }
     }
 
@@ -323,16 +335,10 @@ public final class FileTransferEngine {
     private var draining = false
     private func startNext() {
         // A synchronous first-read failure can call back through failCurrent().
-        guard !draining, current == nil, !pending.isEmpty else { return }
+        guard !draining, current == nil else { return }
         draining = true
-        var consumed = 0
-        defer {
-            pending.removeFirst(consumed)
-            draining = false
-        }
-        while current == nil, consumed < pending.count {
-            let item = pending[consumed]
-            consumed += 1
+        defer { draining = false }
+        while current == nil, let item = nextPending() {
             start(item)
         }
     }
