@@ -42,6 +42,9 @@ final class FileStaging {
                 for directory in temporaryDirectories { try? FileManager.default.removeItem(at: directory) }
             }
             var staged: [URL] = []
+            // Outbox cleanup runs on this same serial worker. Only this batch can
+            // rely on earlier collisions still being present. Keep Unicode spellings distinct.
+            var nextIndex: [Data: Int] = [:]
             var failure: String?
             for url in urls {
                 guard active else { break }
@@ -49,9 +52,12 @@ final class FileStaging {
                 defer { if scoped { url.stopAccessingSecurityScopedResource() } }
                 do {
                     try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-                    let target = try FileNames.uniqueURL(for: url.lastPathComponent, in: folder)
-                    try copy(url, target)
-                    staged.append(target)
+                    let safe = FileNames.sanitized(url.lastPathComponent)
+                    let key = Data(safe.utf8)
+                    let target = try FileNames.availableURL(sanitized: safe, in: folder, startingAt: nextIndex[key] ?? 1)
+                    try copy(url, target.url)
+                    nextIndex[key] = target.index + 1
+                    staged.append(target.url)
                 } catch { failure = "Couldn't read \(url.lastPathComponent): \(error.localizedDescription)" }
             }
             DispatchQueue.main.async { [staged, failure] in

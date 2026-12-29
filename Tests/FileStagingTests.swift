@@ -65,6 +65,36 @@ final class FileStagingTests: XCTestCase {
         await fulfillment(of: [done], timeout: 5)
     }
 
+    @MainActor func testBatchSuffixesRespectHolesFailuresAndInterleavedNames() async throws {
+        try FileManager.default.createDirectory(at: outbox, withIntermediateDirectories: true)
+        for name in ["🎵.txt", "🎵 3.txt"] {
+            try Data([1]).write(to: outbox.appendingPathComponent(name))
+        }
+        let source = root.appendingPathComponent("🎵.txt")
+        let numbered = root.appendingPathComponent("🎵 4.txt")
+        let missing = root.appendingPathComponent("missing/🎵.txt")
+        for file in [source, numbered] { try Data([2]).write(to: file) }
+        let done = expectation(description: "suffixes")
+        let session = FileStaging()
+        session.stage([source, numbered, missing, source, source], in: outbox) { files, failure in
+            XCTAssertNotNil(failure)
+            XCTAssertEqual(files.map(\.lastPathComponent), ["🎵 2.txt", "🎵 4.txt", "🎵 5.txt", "🎵 6.txt"])
+            FileStaging.discard([files[0]])
+            session.stage([source], in: self.outbox) { files, failure in
+                XCTAssertNil(failure)
+                XCTAssertEqual(files.first?.lastPathComponent, "🎵 2.txt")
+                done.fulfill()
+            }
+        }
+        await fulfillment(of: [done], timeout: 5)
+    }
+
+    func testSuffixLimit() throws {
+        let last = try FileNames.availableURL(sanitized: "x", in: outbox, startingAt: 10_000)
+        XCTAssertEqual(last.url.lastPathComponent, "x 10000")
+        XCTAssertThrowsError(try FileNames.availableURL(sanitized: "x", in: outbox, startingAt: last.index + 1))
+    }
+
     @MainActor func testLargeBatch() async throws {
         let inputs = (0..<2000).map { root.appendingPathComponent("file-\($0)") }
         let payload = Data(repeating: 1, count: 65536)
