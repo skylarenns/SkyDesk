@@ -2,6 +2,31 @@ import XCTest
 @testable import SkyDeskCore
 
 final class DatagramSendBufferTests: XCTestCase {
+    func testContinuousBacklogBoundsConsumedStorageAndPreservesOrder() throws {
+        var sender = DatagramSendBuffer()
+        sender.parityGroup = 2
+        let bytes = Data(repeating: 7, count: DatagramPacket.payloadSize + 1)
+        for frame in UInt64(0)..<2000 {
+            let now = Double(frame) / 60
+            XCTAssertTrue(sender.add(frame: frame, bytes: bytes, now: now))
+            guard frame > 0 else { continue }
+            let previous = frame - 1
+            XCTAssertNil(sender.next(budget: 0, now: now))
+            for index in 0..<2 {
+                let packet = try XCTUnwrap(sender.next(budget: 1180, now: now))
+                guard case .data(previous, index, _, _) = packet else { return XCTFail("Out of order") }
+            }
+            if previous.isMultiple(of: 2) {
+                let packet = try XCTUnwrap(sender.next(budget: 1180, now: now))
+                guard case .parity(previous, 0, _, _, _, _) = packet else { return XCTFail("Missing parity") }
+            }
+            // Odd frames leave stale parity for the next dequeue to skip.
+            sender.acknowledge(previous, now: now)
+        }
+        XCTAssertTrue(sender.pending)
+        XCTAssertLessThan(sender.queuedStorageCount, 2048)
+    }
+
     func testSlicedInputSurvivesMutationRepairAndFallback() throws {
         let size = DatagramPacket.payloadSize
         for tail in [1, 37, size] {
