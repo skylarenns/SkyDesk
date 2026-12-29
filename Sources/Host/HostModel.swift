@@ -865,6 +865,7 @@ final class HostModel: ObservableObject {
                     throw DeskError.invalid("SkyDesk on the Mac needs Accessibility permission for your touches and keys. On the Mac: open SkyDesk Host and click Allow.")
                 }
                 var selectedDisplay = displays.first(where: { $0.displayID == displayID })
+                var prepared: PreparedEncoder?
                 var resumedKept = false
                 if !useiPadDesktop { releaseKeptDesktop(reason: "mirroring the Mac display instead") }
                 let sessionFPS = min(fps, (clientDisplay?.maximumFPS ?? fps) >= 120 ? 120 : (clientDisplay?.maximumFPS ?? fps) >= 60 ? 60 : 30)
@@ -883,9 +884,16 @@ final class HostModel: ObservableObject {
                         virtual = try SkyDeskVirtualDisplay(pixelWidth: UInt32(clientDisplay.width),
                                                             height: UInt32(clientDisplay.height), refreshRate: Double(sessionFPS))
                         virtualDisplay = virtual; sessionShape = shape
+                        let settings = EncoderSettings(width: shape.width, height: shape.height, fps: sessionFPS,
+                            bitrate: bitrateMbps * 1_000_000, lowLatencyRateControl: lowLatencyRateControl,
+                            chroma444: clientFeatures & StreamFeature.chroma444 != 0, preferSpeed: fastEncoding)
+                        async let candidate = settings.prepare()
                         try await Task.sleep(nanoseconds: 100_000_000)
                         guard generation == token, self.sessionID == sessionID else { discard(virtual); return }
                         try virtual.activate()
+                        prepared = await candidate
+                        guard generation == token, self.sessionID == sessionID else { discard(virtual); return }
+                        try Task.checkCancellation()
                     }
                     for _ in 0..<20 {
                         let available = try await SCShareableContent.excludingDesktopWindows(false, onScreenWindowsOnly: true).displays
@@ -900,9 +908,11 @@ final class HostModel: ObservableObject {
                         throw DeskError.invalid("macOS did not provide the requested Retina display mode.")
                     }
                 }
+                guard generation == token, self.sessionID == sessionID else { return }
+                try Task.checkCancellation()
                 guard let display = selectedDisplay else { throw DeskError.invalid("Select an available Mac display.") }
                 @MainActor func makePipeline(chroma444: Bool) throws -> DisplayCapture {
-                    try DisplayCapture(display: display, longestEdge: useiPadDesktop ? 4096 : longestEdge, fps: sessionFPS,
+                    try DisplayCapture(display: display, prepared: prepared, longestEdge: useiPadDesktop ? 4096 : longestEdge, fps: sessionFPS,
                         bitrate: bitrateMbps * 1_000_000, inputEnabled: allowInput, lowLatencyRateControl: lowLatencyRateControl,
                         nativeDesktop: useiPadDesktop, clientFeatures: clientFeatures, hostName: Host.current().localizedName,
                         clipboard: allowClipboard, files: allowFiles, audio: allowAudio && HostAudio.supported, chroma444: chroma444,
@@ -918,6 +928,7 @@ final class HostModel: ObservableObject {
                     if wants444 { MetricsLog.shared.append("host  4:4:4 is not available on this Mac's encoder; using 4:2:0") }
                     pipeline = try makePipeline(chroma444: false)
                 }
+                prepared = nil
                 // UDP only for the session that agreed to it; the router starts every session on TCP.
                 let datagrams = (pipeline.info.features ?? 0) & StreamFeature.datagramVideo != 0 && datagramListener != nil
                 self.router.end()
