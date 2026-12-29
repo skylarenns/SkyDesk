@@ -347,7 +347,12 @@ final class HostModel: ObservableObject {
         let current = LANAddressDiscovery.current()
         if current != lanAddresses { lanAddresses = current }
     }
-    func refreshPermissions() { screenAllowed = CGPreflightScreenCaptureAccess(); inputAllowed = AXIsProcessTrusted() }
+    func refreshPermissions() {
+        let screen = CGPreflightScreenCaptureAccess()
+        if screenAllowed != screen { screenAllowed = screen }
+        let inputTrusted = AXIsProcessTrusted()
+        if inputAllowed != inputTrusted { inputAllowed = inputTrusted }
+    }
     func requestScreen() {
         CGRequestScreenCaptureAccess(); refreshPermissions()
         if !screenAllowed { openPrivacy("Privacy_ScreenCapture") }
