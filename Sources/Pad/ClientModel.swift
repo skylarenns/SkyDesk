@@ -402,9 +402,9 @@ final class ClientModel: ObservableObject {
         connectToMostRecent()
     }
     /// Tries the newest remembered Mac that has a saved password; does nothing on a first launch.
-    private func connectToMostRecent() {
+    private func connectToMostRecent(using targets: [ConnectTarget]? = nil) {
         guard info == nil, !connecting, probe == nil else { return }
-        let candidates = automaticTargets
+        let candidates = targets ?? automaticTargets
         guard let newest = candidates.first else { return }
         guard candidates.count > 1 else { start(newest, automatic: true); return }
         // Several remembered addresses (home Wi-Fi, a VPN address…): ask them all, use the newest that answers.
@@ -427,7 +427,12 @@ final class ClientModel: ObservableObject {
     /// After a lost link or a return to the app: the address that just worked may be the wrong one now
     /// (left home, joined the VPN), so with several remembered addresses they are all asked again.
     private func reconnect(to target: ConnectTarget) {
-        if automaticTargets.count > 1 { connectToMostRecent() } else { start(target, automatic: true) }
+        let candidates = automaticTargets
+        if candidates.count > 1 {
+            connectToMostRecent(using: candidates)
+        } else {
+            start(target, automatic: true)
+        }
     }
     func browse() {
         guard browser == nil else { return }
