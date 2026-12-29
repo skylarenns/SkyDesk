@@ -21,32 +21,42 @@ final class WindowMigrator: @unchecked Sendable {
     private var timer: DispatchSourceTimer?
     private let frozen = NSLock()
     private var isFrozen = false
+    private var generation: UInt64 = 0
     private let ownPID = ProcessInfo.processInfo.processIdentifier
 
     /// Step 1, while both desktops are still active: remember every movable window
     /// and move the ones on other desktops onto the iPad desktop.
     /// `mac`: the Mac's own display, in the arrangement the windows are read in now.
-    func migrate(to target: CGRect, mac: CGRect?, desktops: [CGRect], apps: [pid_t]) async -> Int {
+    @MainActor func migrate(to target: CGRect, mac: CGRect?, desktops: [CGRect], apps: [pid_t]) async -> Int {
         await withCheckedContinuation { continuation in
+            // Register on the controller's actor before it can disconnect. Only the
+            // latest request may thaw the queue, after any preceding restore.
+            let token = invalidate()
             queue.async {
-                self.entries = []; self.active = true; self.setFrozen(false); self.recordedMac = mac
                 var moved = 0
+                defer { continuation.resume(returning: moved) }
+                guard self.begin(token) else { return }
+                self.entries = []; self.active = true; self.recordedMac = mac
                 for pid in apps {
-                    for element in self.windows(of: pid) {
-                        guard let frame = self.frame(of: element) else { continue }
+                    guard !self.frozenNow else { return }
+                    for element in self.windows(of: pid, cancellable: true) {
+                        guard !self.frozenNow else { return }
+                        guard let frame = self.frame(of: element, cancellable: true) else { continue }
+                        guard !self.frozenNow else { return }
                         var entry = Entry(element: element, pid: pid, original: frame, placed: frame, lastSeen: frame)
                         if !WindowPlacement.isContained(frame, in: target) {
                             let source = WindowPlacement.desktop(for: frame, among: desktops) ?? target
-                            entry.placed = self.place(element, WindowPlacement.fit(frame, from: source, into: target), shrinkFirst: true)
+                            entry.placed = self.place(element, WindowPlacement.fit(frame, from: source, into: target), shrinkFirst: true, cancellable: true)
+                            // Even a partial resize needs its original frame for restore.
                             entry.lastSeen = entry.placed
                             moved += 1
                         }
                         self.entries.append(entry)
                     }
                 }
+                guard !self.frozenNow else { return }
                 self.startTracking()
                 DisplayLog.write("migrate: \(self.entries.count) windows recorded with the Mac display at \(mac.map { "\($0)" } ?? "?"), \(moved) moved to \(target)")
-                continuation.resume(returning: moved)
             }
         }
     }
@@ -59,9 +69,9 @@ final class WindowMigrator: @unchecked Sendable {
             var fixed = 0
             for pid in apps {
                 guard !self.frozenNow else { return }
-                for element in self.windows(of: pid, sweeping: true) {
+                for element in self.windows(of: pid, cancellable: true) {
                     guard !self.frozenNow else { return }
-                    guard let frame = self.frame(of: element, sweeping: true) else { continue }
+                    guard let frame = self.frame(of: element, cancellable: true) else { continue }
                     let fine = strict ? WindowPlacement.isContained(frame, in: target) : WindowPlacement.isReachable(frame, in: target)
                     let index = self.entries.firstIndex { CFEqual($0.element, element) }
                     guard !self.frozenNow else { return }
@@ -71,7 +81,7 @@ final class WindowMigrator: @unchecked Sendable {
                         if strict, let index { self.entries[index].placed = frame; self.entries[index].lastSeen = frame }
                         continue
                     }
-                    let placed = self.place(element, WindowPlacement.fit(frame, from: frame.union(target), into: target), shrinkFirst: true, sweeping: true)
+                    let placed = self.place(element, WindowPlacement.fit(frame, from: frame.union(target), into: target), shrinkFirst: true, cancellable: true)
                     guard !self.frozenNow else { return }
                     if let index { self.entries[index].placed = placed; self.entries[index].lastSeen = placed }
                     fixed += 1
@@ -82,10 +92,10 @@ final class WindowMigrator: @unchecked Sendable {
     }
     /// Call synchronously before the display arrangement is changed back, so tracking
     /// never mistakes the coordinate shift of a display change for a user move.
-    func freeze() { setFrozen(true) }
+    func freeze() { _ = invalidate() }
     /// Step 3: wait (bounded) for the Mac desktop, then return windows to it.
     func restore(mac: CGRect?, ready: @escaping @Sendable () -> Bool) {
-        setFrozen(true)
+        freeze()
         queue.async {
             guard self.active else { return }
             self.active = false; self.timer?.cancel(); self.timer = nil
@@ -124,7 +134,18 @@ final class WindowMigrator: @unchecked Sendable {
         }
     }
     private var frozenNow: Bool { frozen.lock(); defer { frozen.unlock() }; return isFrozen }
-    private func setFrozen(_ value: Bool) { frozen.lock(); isFrozen = value; frozen.unlock() }
+    private func invalidate() -> UInt64 {
+        frozen.lock(); defer { frozen.unlock() }
+        generation &+= 1
+        isFrozen = true
+        return generation
+    }
+    private func begin(_ token: UInt64) -> Bool {
+        frozen.lock(); defer { frozen.unlock() }
+        guard token == generation else { return false }
+        isFrozen = false
+        return true
+    }
     /// Remembers where each migrated window is, so a user's own move or resize on the
     /// iPad desktop is respected when the Mac desktop returns.
     private func startTracking() {
@@ -145,7 +166,7 @@ final class WindowMigrator: @unchecked Sendable {
     }
 
     // MARK: Accessibility geometry
-    private func windows(of pid: pid_t, sweeping: Bool = false) -> [AXUIElement] {
+    private func windows(of pid: pid_t, cancellable: Bool = false) -> [AXUIElement] {
         // Accessibility calls on our own process run in-process on this background thread,
         // and AppKit traps when a window frame is set off the main thread. The host's own
         // windows are moved with AppKit by MacDisplayController instead.
@@ -155,14 +176,14 @@ final class WindowMigrator: @unchecked Sendable {
         guard let raw = attribute(app, kAXWindowsAttribute), let list = raw as? [AXUIElement] else { return [] }
         var movable: [AXUIElement] = []
         for window in list {
-            if sweeping && frozenNow { return [] }
+            if cancellable && frozenNow { return [] }
             AXUIElementSetMessagingTimeout(window, 0.25)
             guard (attribute(window, kAXRoleAttribute) as? String) == kAXWindowRole,
-                  !(sweeping && frozenNow),
+                  !(cancellable && frozenNow),
                   (attribute(window, kAXMinimizedAttribute) as? Bool) != true,
-                  !(sweeping && frozenNow),
+                  !(cancellable && frozenNow),
                   (attribute(window, "AXFullScreen") as? Bool) != true else { continue }
-            if sweeping && frozenNow { return [] }
+            if cancellable && frozenNow { return [] }
             var settable: DarwinBoolean = false
             if AXUIElementIsAttributeSettable(window, kAXPositionAttribute as CFString, &settable) == .success && settable.boolValue {
                 movable.append(window)
@@ -170,9 +191,9 @@ final class WindowMigrator: @unchecked Sendable {
         }
         return movable
     }
-    private func frame(of window: AXUIElement, sweeping: Bool = false) -> CGRect? {
+    private func frame(of window: AXUIElement, cancellable: Bool = false) -> CGRect? {
         guard let position = attribute(window, kAXPositionAttribute),
-              !(sweeping && frozenNow), let size = attribute(window, kAXSizeAttribute),
+              !(cancellable && frozenNow), let size = attribute(window, kAXSizeAttribute),
               CFGetTypeID(position) == AXValueGetTypeID(), CFGetTypeID(size) == AXValueGetTypeID() else { return nil }
         var point = CGPoint.zero; var extent = CGSize.zero
         guard AXValueGetValue(unsafeBitCast(position, to: AXValue.self), .cgPoint, &point),
@@ -181,20 +202,20 @@ final class WindowMigrator: @unchecked Sendable {
         return CGRect(origin: point, size: extent)
     }
     /// Returns the frame the app actually accepted (apps may enforce minimum sizes).
-    private func place(_ window: AXUIElement, _ frame: CGRect, shrinkFirst: Bool, sweeping: Bool = false) -> CGRect {
+    private func place(_ window: AXUIElement, _ frame: CGRect, shrinkFirst: Bool, cancellable: Bool = false) -> CGRect {
         var point = frame.origin; var extent = frame.size
         guard let position = AXValueCreate(.cgPoint, &point), let size = AXValueCreate(.cgSize, &extent) else { return frame }
         // Size is clamped to the display the window is on, so set it on both sides of the move.
-        // Restore runs while frozen. Only sweeps should abandon pending AX writes.
-        if sweeping && frozenNow { return frame }
+        // Restore runs while frozen. Migration and sweeps can abandon pending AX writes.
+        if cancellable && frozenNow { return frame }
         if shrinkFirst { AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, size) }
-        if sweeping && frozenNow { return frame }
+        if cancellable && frozenNow { return frame }
         AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position)
-        if sweeping && frozenNow { return frame }
+        if cancellable && frozenNow { return frame }
         AXUIElementSetAttributeValue(window, kAXSizeAttribute as CFString, size)
         if !shrinkFirst { AXUIElementSetAttributeValue(window, kAXPositionAttribute as CFString, position) }
-        if sweeping && frozenNow { return frame }
-        return self.frame(of: window, sweeping: sweeping) ?? frame
+        if cancellable && frozenNow { return frame }
+        return self.frame(of: window, cancellable: cancellable) ?? frame
     }
     private func attribute(_ element: AXUIElement, _ name: String) -> CFTypeRef? {
         var value: CFTypeRef?
