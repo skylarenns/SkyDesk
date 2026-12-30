@@ -74,11 +74,15 @@ public enum FileNames {
     }
     /// `folder/name`, or `folder/name 2.ext`, `name 3.ext`… when taken. Always directly inside `folder`.
     public static func uniqueURL(for name: String, in folder: URL, fileManager: FileManager = .default) throws -> URL {
-        let safe = sanitized(name)
+        try availableURL(sanitized: sanitized(name), in: folder, startingAt: 1, fileManager: fileManager).url
+    }
+
+    static func availableURL(sanitized safe: String, in folder: URL, startingAt first: Int,
+                             fileManager: FileManager = .default) throws -> (url: URL, index: Int) {
         let ext = (safe as NSString).pathExtension
         let stem = (safe as NSString).deletingPathExtension
         var prefix: String?
-        for index in 1...10_000 {
+        for index in first..<10_001 {
             let candidate = index == 1 ? safe : (ext.isEmpty ? "\(stem) \(index)" : "\(stem) \(index).\(ext)")
             // Skip only confirmed collisions. Every possible destination still passes the URL checks below.
             if let prefix, access(prefix + candidate, F_OK) == 0 { continue }
@@ -86,8 +90,8 @@ public enum FileNames {
             guard url.deletingLastPathComponent().standardizedFileURL.path == folder.standardizedFileURL.path else {
                 throw DeskError.invalid("Unsafe file name.")
             }
-            if !fileManager.fileExists(atPath: url.path) { return url }
-            if index == 1, folder.isFileURL, fileManager === FileManager.default {
+            if !fileManager.fileExists(atPath: url.path) { return (url, index) }
+            if index == first, folder.isFileURL, fileManager === FileManager.default {
                 prefix = folder.path + "/"
             }
         }
