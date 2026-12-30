@@ -131,6 +131,7 @@ public struct DatagramSendBuffer {
     private var probing: [Piece] = []
     private var queued: [Piece] = []
     private var queuedHead = 0
+    var queuedStorageCount: Int { queued.count }
     public private(set) var bytesHeld = 0
     public private(set) var piecesSent = 0
     /// Pieces sent again because the iPad asked: the measure of loss.
@@ -183,6 +184,12 @@ public struct DatagramSendBuffer {
         let group = parityGroup.map { max(1, min(DatagramPacket.largestParityGroup, $0)) }
         frames[frame] = Entry(pieces: pieces, bytes: bytes, parityGroup: group, sentAt: now, lastSent: Array(repeating: -1, count: pieces.count), lastProbe: now)
         bytesHeld += bytes.count
+        // At the send cap, next() may never see an empty queue. Reclaim consumed slots
+        // in batches, moving at most one remaining piece per piece consumed.
+        if queuedHead >= 1024, queuedHead >= queued.count - queuedHead {
+            queued.removeFirst(queuedHead)
+            queuedHead = 0
+        }
         if let group {
             // Each group's pieces, then its parity: an index past the last piece stands for "parity of group n".
             for start in stride(from: 0, to: pieces.count, by: group) {
