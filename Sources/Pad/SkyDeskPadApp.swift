@@ -716,7 +716,8 @@ private struct SessionStatusView: View {
         return "battery.\(min(100, ((level + 12) / 25) * 25))percent"
     }
     var body: some View {
-        TimelineView(.periodic(from: .now, by: 1)) { context in
+        // Anchor to a whole minute. Fixed intervals also cover the repeated hour when DST ends.
+        TimelineView(.periodic(from: Date(timeIntervalSinceReferenceDate: 0), by: 60)) { context in
             HStack(spacing: 10) {
                 VStack(alignment: .leading, spacing: 0) {
                     Text(context.date, format: .dateTime.hour().minute()).font(.caption.bold())
