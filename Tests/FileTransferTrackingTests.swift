@@ -92,3 +92,34 @@ extension FileTransferTrackingTests {
         }
     }
 }
+
+extension FileTransferTrackingTests {
+    func testCloseFailsOnlyActiveAndQueuedFilesInOrderAcrossBatches() throws {
+        let directory = FileManager.default.temporaryDirectory
+        let file = directory.appendingPathComponent(UUID().uuidString)
+        try Data().write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let queue = DispatchQueue(label: "transfer.fifo")
+        let engine = FileTransferEngine(directory: directory, queue: queue)
+        var offers = [FileEvent]()
+        var failures = [String]()
+        engine.sendMessage = { message in
+            if case .file(let event) = message, event.kind == .offer { offers.append(event) }
+        }
+        engine.onProgress = { progress in
+            if case .failed = progress.state { failures.append(progress.name) }
+        }
+        for name in ["a", "b", "c", "d", "e"] { engine.send(fileAt: file, name: name) }
+        for name in ["a", "b"] {
+            let offer = try queue.sync { try XCTUnwrap(offers.last) }
+            XCTAssertEqual(offer.name, name)
+            engine.handle(try .control(.file(FileEvent(kind: .saved, id: offer.id))))
+            if name == "a" { engine.send(fileAt: file, name: "f") }
+        }
+        engine.close(reason: "offline")
+        queue.sync {
+            XCTAssertEqual(offers.compactMap(\.name), ["a", "b", "c"])
+            XCTAssertEqual(failures, ["c", "d", "e", "f"])
+        }
+    }
+}
