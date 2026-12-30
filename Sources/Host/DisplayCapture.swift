@@ -27,7 +27,7 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
     var onFailure: ((String) -> Void)?
     let info: StreamInfo
 
-    init(display: SCDisplay, longestEdge: Int, fps: Int, bitrate: Int, inputEnabled: Bool,
+    init(display: SCDisplay, prepared: PreparedEncoder? = nil, longestEdge: Int, fps: Int, bitrate: Int, inputEnabled: Bool,
          lowLatencyRateControl: Bool, nativeDesktop: Bool = false, clientFeatures: Int = 0, hostName: String? = nil,
          clipboard: Bool = false, files: Bool = false, audio: Bool = false, chroma444: Bool = false, preferSpeed: Bool = false,
          microphone: Bool = false) throws {
@@ -44,8 +44,9 @@ final class DisplayCapture: NSObject, SCStreamOutput, SCStreamDelegate {
                           features: Self.features(client: clientFeatures, inputEnabled: inputEnabled, clipboard: clipboard, files: files, audio: audio, chroma444: chroma444, microphone: microphone), hostName: hostName)
         try info.validate()
         let full = (info.features ?? 0) & StreamFeature.chroma444 != 0
-        encoder = try HEVCEncoder(width: info.width, height: info.height, fps: fps, bitrate: bitrate,
-                                  lowLatencyRateControl: lowLatencyRateControl, chroma444: full, preferSpeed: preferSpeed)
+        let settings = EncoderSettings(width: info.width, height: info.height, fps: fps, bitrate: bitrate,
+                                       lowLatencyRateControl: lowLatencyRateControl, chroma444: full, preferSpeed: preferSpeed)
+        encoder = try prepared?.matching(settings) ?? settings.makeEncoder()
         super.init()
         let configuration = SCStreamConfiguration()
         configuration.width = info.width; configuration.height = info.height
