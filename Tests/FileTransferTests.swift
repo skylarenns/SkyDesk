@@ -234,13 +234,64 @@ final class FileTransferTests: XCTestCase {
         }
     }
 
+    func testCompletionQueuesBehindFinalChunkBeforeReceiverWrites() throws {
+        let source = root.appendingPathComponent("source")
+        try Data([42]).write(to: source)
+        for reject in [false, true] {
+            let queue = DispatchQueue(label: "file.sender")
+            let disk = DispatchQueue(label: "file.receiver")
+            let sender = FileTransferEngine(directory: root, queue: queue)
+            let receiver = FileTransferEngine(directory: root.appendingPathComponent("dest"), queue: disk)
+            let complete = expectation(description: "complete queued without ACK")
+            let terminal = expectation(description: "receiver result")
+            var replies = [FileEvent.Kind]()
+            var result: FileTransferEngine.Progress.State?
+            sender.onProgress = { progress in
+                if progress.state != .active { result = progress.state; terminal.fulfill() }
+            }
+            sender.sendMessage = { message in
+                receiver.handle(try! .control(message))
+                if case .file(let event) = message, event.kind == .complete {
+                    // A premature saved reply cannot substitute for the final ACK.
+                    sender.handle(try! .control(.file(FileEvent(kind: .saved, id: event.id))))
+                    complete.fulfill()
+                }
+            }
+            sender.sendPacket = { packet, accepted in
+                let chunk = try! FileChunk(packet: packet)
+                receiver.handle(reject ? FileChunk(id: chunk.id, offset: 1, data: chunk.data).packet() : packet)
+                accepted(true)
+            }
+            receiver.sendMessage = { message in
+                if case .file(let event) = message { replies.append(event.kind) }
+                sender.handle(try! .control(message))
+            }
+            disk.suspend()
+            sender.send(fileAt: source)
+            wait(for: [complete], timeout: 2)
+            queue.sync { XCTAssertNil(result) }
+            disk.resume()
+            wait(for: [terminal], timeout: 2)
+            disk.sync { XCTAssertEqual(replies, reject ? [.failed] : [.ack, .saved]) }
+            queue.sync {
+                if reject {
+                    guard case .failed = result else { return XCTFail("Rejected write reported success") }
+                } else {
+                    XCTAssertEqual(result, .saved("source"))
+                }
+                sender.sendMessage = nil
+                sender.sendPacket = nil
+            }
+        }
+    }
+
     func testSlowProgressThenMissingSaveConfirmation() throws {
         let file = root.appendingPathComponent("slow")
         try Data(count: 4).write(to: file)
         let queue = DispatchQueue(label: "slow-acks")
         let engine = FileTransferEngine(directory: root, queue: queue, acknowledgementTimeout: 0.4)
         defer { engine.close(reason: "done"); queue.sync {} }
-        let complete = expectation(description: "all bytes acknowledged")
+        let complete = expectation(description: "completion sent")
         let failed = expectation(description: "missing saved reply")
         engine.sendMessage = { message in
             guard case .file(let event) = message else { return }

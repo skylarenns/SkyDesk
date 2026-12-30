@@ -302,7 +302,8 @@ public final class FileTransferEngine {
             report(outgoingDone: bytes)
             pump()
         case .saved:
-            guard current?.id == event.id, var progress = currentProgress else { return }
+            guard let sender = current, sender.id == event.id, completeSent.contains(event.id),
+                  sender.acked == sender.size, var progress = currentProgress else { return }
             progress.done = progress.size; progress.state = .saved(event.name ?? progress.name)
             onProgress?(progress)
             clearCurrent(); startNext()
@@ -365,7 +366,9 @@ public final class FileTransferEngine {
     private func pump() {
         guard !pumping, !closed, let sender = current else { return }
         if sender.allSent {
-            if sender.sent == sender.acked, currentProgress?.state == .active, !completeSent.contains(sender.id) {
+            // The serial file channel delivers complete behind the accepted, paced
+            // final chunk. The receiver writes and ACKs it before handling complete.
+            if currentProgress?.state == .active, !completeSent.contains(sender.id) {
                 completeSent.insert(sender.id)
                 watchdog?.schedule(deadline: .now() + acknowledgementTimeout)
                 sendMessage?(.file(FileEvent(kind: .complete, id: sender.id)))
