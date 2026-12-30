@@ -324,7 +324,9 @@ public final class VideoDatagramReceiver {
             }
             self.orphanedSince = nil
             let missing = self.buffer.missing(now: seconds())
-            if !missing.isEmpty { connection.send(content: DatagramPacket.nack(missing).encoded(), completion: .contentProcessed { _ in }) }
+            DatagramPacket.sendNacks(missing) { data in
+                connection.send(content: data, completion: .contentProcessed { _ in })
+            }
         }
         self.timer = timer; timer.resume()
         armIfNeeded() // Pieces may precede ready, or survive a reconnect.
