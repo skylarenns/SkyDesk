@@ -194,6 +194,29 @@ public final class FileTransferEngine {
     }
     /// Called on the engine queue whenever a transfer advances (throttled) or finishes.
     public var onProgress: ((Progress) -> Void)?
+    /// Opt in to one delivery instead of individual onProgress calls during close.
+    public var onCloseFailures: ((CloseFailures, [String]) -> Void)?
+
+    public struct CloseFailures {
+        fileprivate var started: [Progress] = []
+        fileprivate var pendingTail: [Progress] = []
+
+        /// Started transfers may already be visible. Pending IDs are always new.
+        public func applying(to history: [Progress]) -> [Progress] {
+            if pendingTail.count == 20 { return pendingTail.reversed() }
+            var rows = history
+            for progress in started {
+                if let index = rows.firstIndex(where: { $0.id == progress.id }) {
+                    rows[index] = progress
+                } else {
+                    rows.insert(progress, at: 0)
+                    if rows.count > 20 { rows.removeLast() }
+                }
+            }
+            return pendingTail.reversed() + rows.prefix(20 - pendingTail.count)
+        }
+    }
+
     public var sendMessage: ((ControlMessage) -> Void)?
     /// The completion reports whether the transport accepted the packet.
     public var sendPacket: ((WirePacket, @escaping (Bool) -> Void) -> Void)?
@@ -252,6 +275,23 @@ public final class FileTransferEngine {
         queue.async { [self] in
             guard !closed else { return }
             closed = true
+            // Keep cleanup names off the UI queue, including rows evicted from history.
+            let deliver = onCloseFailures
+            let currentID = currentProgress?.id
+            var failures = CloseFailures()
+            var names: [String] = []
+            let onProgress: ((Progress) -> Void)? = deliver == nil ? self.onProgress : { progress in
+                if progress.outgoing { names.append(progress.name) }
+                if !progress.outgoing || progress.id == currentID {
+                    failures.started.append(progress)
+                } else {
+                    failures.pendingTail.append(progress)
+                    if failures.pendingTail.count > 20 { failures.pendingTail.removeFirst() }
+                }
+            }
+            defer {
+                if !failures.started.isEmpty || !names.isEmpty { deliver?(failures, names) }
+            }
             receiver.cancelAll()
             for (_, var progress) in incoming { progress.state = .failed(reason); onProgress?(progress) }
             incoming.removeAll()

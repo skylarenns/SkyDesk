@@ -28,6 +28,15 @@ final class FileStaging {
         lock.lock(); cancelled = true; lock.unlock()
     }
 
+    static func discard(names: [String], in folder: URL) {
+        guard !names.isEmpty else { return }
+        worker.async {
+            for name in names {
+                try? FileManager.default.removeItem(at: folder.appendingPathComponent(name, isDirectory: false))
+            }
+        }
+    }
+
     static func discard(_ urls: [URL]) {
         worker.async {
             for url in urls { try? FileManager.default.removeItem(at: url) }

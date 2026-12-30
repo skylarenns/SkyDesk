@@ -1403,6 +1403,14 @@ final class ClientModel: ObservableObject {
             guard let channel else { done(false); return }
             channel.send(packet, completion: done)
         }
+        let outbox = Self.outbox
+        engine.onCloseFailures = { [weak self] failures, names in
+            FileStaging.discard(names: names, in: outbox)
+            DispatchQueue.main.async {
+                guard let self else { return }
+                self.transfers = failures.applying(to: self.transfers)
+            }
+        }
         engine.onProgress = { [weak self] progress in
             DispatchQueue.main.async { self?.record(progress) }
         }
